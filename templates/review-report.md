@@ -96,8 +96,8 @@ verdict: "<pass | pass-with-risks | fail | blocked | approve | approve-with-risk
 
 Для Devil's Advocate используйте:
 
-- `pass` — actionable objections нет, можно выходить из Devil's Advocate loop;
-- `pass-with-risks` — есть замечания, вопросы или риски, которые нужно закрыть до выхода из loop;
+- `pass` — actionable objections нет, можно выходить из Devil's Advocate gate;
+- `pass-with-risks` — есть замечания, вопросы или риски, которые нужно закрыть до выхода из gate;
 - `fail` — документ требует существенной переработки;
 - `blocked` — проверку нельзя завершить без недостающего контекста.
 

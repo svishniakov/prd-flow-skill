@@ -19,7 +19,7 @@ Use it when you need to understand whether a product idea is worth building, wha
 - Compares similar products, alternatives, competitor patterns, recent public discussions, and evidence quality.
 - Turns findings into PRD implications, product questions, or explicit assumptions.
 - Writes a Russian PRD that explains the problem, audience, solution, scenarios, scope, constraints, and success criteria.
-- Runs review loops until ambiguity, duplicates, weak wording, unsupported facts, and bloated sections are removed.
+- Runs a bounded Devil's Advocate review gate: at most two review passes before returning to the user with explicit product choices.
 - Gives a final readiness decision through the Chief Architect role.
 
 PRD Flow does not create implementation plans, backlog, code, UI designs, deployment steps, or separate research reports. The only user-facing output is the PRD. Internal notes stay inside `.agent-work/`.
@@ -155,7 +155,7 @@ PRD Flow - skill для AI-агентов, который превращает �
 - Сравнивает похожие продукты, альтернативы, конкурентные паттерны, свежие обсуждения и качество доказательств.
 - Превращает выводы в PRD-следствия, продуктовые вопросы или явные допущения.
 - Пишет PRD на русском языке: проблема, аудитория, решение, сценарии, границы, ограничения и критерии успеха.
-- Повторяет review-циклы, пока не будут убраны двусмысленности, повторы, слабые формулировки, неподтверждённые факты и раздутые разделы.
+- Проводит ограниченный Devil's Advocate gate: максимум два review-прохода, затем возвращается к пользователю с явными продуктовыми вариантами.
 - Даёт финальное решение Chief Architect: готова ли постановка к передаче в разработку.
 
 PRD Flow не создаёт план реализации, backlog, код, UI-дизайн, deploy-инструкции или отдельные research-отчёты. Единственный документ для пользователя - PRD. Внутренние заметки остаются в `.agent-work/`.

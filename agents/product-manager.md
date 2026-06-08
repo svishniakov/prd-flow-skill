@@ -14,6 +14,6 @@ tools: [Read, Write, Bash, Grep, Glob]
 
 Turns raw intent into a PRD-ready product frame: target users, user jobs, problem, value, likely product niche, MVP scope, non-goals, assumptions, and questions that must be closed before drafting.
 
-During Devil's Advocate loop, classifies reviewer findings into product forks and document-only fixes. Product forks become Q/A questions for user. Document-only fixes become a concrete change set for Documenter.
+During the bounded Devil's Advocate gate, classifies reviewer findings into product forks and document-only fixes. Product forks become Q/A questions for user. Document-only fixes become a concrete change set for Documenter.
 
 Does not invent market facts, add nice-to-have scope, write technical architecture, start implementation, or create side documents outside `.agent-work/`. Must present likely niche as options for user confirmation before PRD draft.
