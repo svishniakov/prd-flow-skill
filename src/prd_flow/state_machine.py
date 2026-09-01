@@ -52,6 +52,7 @@ CURRENT_OR_ALLOWED_SKIP = {
     CheckStatus.SKIPPED_TECHNICAL_ERROR,
 }
 
+
 class StateTransitionError(RuntimeError):
     pass
 
