@@ -1,0 +1,6 @@
+interface:
+  display_name: "PRD Flow"
+  short_description: "Create and review PRDs with gated checks"
+  default_prompt: "Use $prd-flow to create or review one PRD through the v2 gated workflow."
+policy:
+  allow_implicit_invocation: false
