@@ -12,7 +12,6 @@ from prd_flow.contracts import (
     InitialTurn,
     IntakeAnswerRecord,
     IntakeQuestionRecord,
-    IntakeTopic,
     MetricDefinition,
     MetricSource,
     MetricState,
@@ -135,7 +134,7 @@ def _state() -> object:
 
 
 def _intake_question(
-    topic: IntakeTopic,
+    topic: str,
     index: int,
     *,
     changed_fields: list[str] | None = None,
@@ -153,7 +152,7 @@ def _intake_question(
 
 
 def _intake_answer(
-    topic: IntakeTopic,
+    topic: str,
     index: int,
     *,
     changed_fields: list[str] | None = None,
@@ -181,12 +180,12 @@ def _completed_intake_state() -> object:
         source_versions=_source_versions(),
         initial_turn=InitialTurn(
             question=_intake_question(
-                IntakeTopic.AUDIENCE_PROBLEM_OUTCOME,
+                "audience_problem_outcome",
                 1,
                 changed_fields=["audience", "problem", "expected_outcome"],
             ),
             answer=_intake_answer(
-                IntakeTopic.AUDIENCE_PROBLEM_OUTCOME,
+                "audience_problem_outcome",
                 1,
                 changed_fields=["audience", "problem", "expected_outcome"],
                 boundary_updates={
@@ -204,13 +203,13 @@ def _completed_intake_state() -> object:
     )
     for index, topic in enumerate(
         [
-            IntakeTopic.SCOPE,
-            IntakeTopic.PRIMARY_SCENARIO,
-            IntakeTopic.RULES_AND_BRANCHES,
-            IntakeTopic.EXCEPTIONS,
-            IntakeTopic.METRICS,
-            IntakeTopic.NON_FUNCTIONAL,
-            IntakeTopic.FINAL_REVIEW,
+            "scope",
+            "primary_scenario",
+            "rules_and_branches",
+            "exceptions",
+            "metrics",
+            "non_functional",
+            "final_review",
         ],
         start=2,
     ):
@@ -301,7 +300,7 @@ def _completed_intake_state_with_boundary_answer() -> object:
     state = register_intake_answer(
         state,
         _intake_answer(
-            IntakeTopic.SCOPE,
+            "scope",
             2,
             changed_fields=["primary_scenario"],
             boundary_updates={"primary_scenario": "Primary deposit flow"},
@@ -470,7 +469,7 @@ def _chief_state_with_finding_with_boundary_answer():
 
 def _fresh_replacement_answer() -> IntakeAnswerRecord:
     return _intake_answer(
-        IntakeTopic.SCOPE,
+        "scope",
         2,
         changed_fields=["primary_scenario"],
         boundary_updates={"primary_scenario": "Primary deposit flow v2"},
@@ -1323,12 +1322,12 @@ def test_intake_replacement_keeps_topic_closed_and_updates_links() -> None:
         source_versions=_source_versions(),
         initial_turn=InitialTurn(
             question=_intake_question(
-                IntakeTopic.AUDIENCE_PROBLEM_OUTCOME,
+                "audience_problem_outcome",
                 1,
                 changed_fields=["audience", "problem", "expected_outcome"],
             ),
             answer=_intake_answer(
-                IntakeTopic.AUDIENCE_PROBLEM_OUTCOME,
+                "audience_problem_outcome",
                 1,
                 changed_fields=["audience", "problem", "expected_outcome"],
                 boundary_updates={
@@ -1345,7 +1344,7 @@ def test_intake_replacement_keeps_topic_closed_and_updates_links() -> None:
         ),
     )
     replacement = _intake_answer(
-        IntakeTopic.AUDIENCE_PROBLEM_OUTCOME,
+        "audience_problem_outcome",
         1,
         changed_fields=["audience", "problem", "expected_outcome"],
         boundary_updates={
@@ -1376,16 +1375,16 @@ def test_intake_question_rejects_second_pending_and_completed_intake() -> None:
         initial_request="Need PRD",
         source_versions=_source_versions(),
         initial_turn=InitialTurn(
-            question=_intake_question(IntakeTopic.AUDIENCE_PROBLEM_OUTCOME, 1),
-            answer=_intake_answer(IntakeTopic.AUDIENCE_PROBLEM_OUTCOME, 1),
+            question=_intake_question("audience_problem_outcome", 1),
+            answer=_intake_answer("audience_problem_outcome", 1),
         ),
     )
-    state = register_intake_question(state, _intake_question(IntakeTopic.SCOPE, 2))
+    state = register_intake_question(state, _intake_question("scope", 2))
 
     with pytest.raises(StateTransitionError):
-        register_intake_question(state, _intake_question(IntakeTopic.PRIMARY_SCENARIO, 3))
+        register_intake_question(state, _intake_question("primary_scenario", 3))
     with pytest.raises(StateTransitionError):
-        register_intake_question(_completed_intake_state(), _intake_question(IntakeTopic.SCOPE, 9))
+        register_intake_question(_completed_intake_state(), _intake_question("scope", 9))
 
 
 def test_ai_slops_and_devils_advocate_limits_on_same_basis() -> None:

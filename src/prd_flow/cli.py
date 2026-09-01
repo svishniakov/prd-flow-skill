@@ -52,6 +52,7 @@ from .state_machine import (
     create_session_state,
     current_chief_architect_basis,
     determine_next_action,
+    open_intake_plan_items,
     record_role_result,
     record_sequential_result,
     record_template_check_result,
@@ -262,12 +263,16 @@ def _handle_session_create(private_root_arg: str | None) -> int:
     if "initial_turn" not in payload:
         print("session-create requires initial_turn", file=sys.stderr)
         return 1
+    if "intake_plan" not in payload:
+        print("session-create requires intake_plan", file=sys.stderr)
+        return 1
     state = create_session_state(
         session_id=payload["session_id"],
         prd_id=payload["prd_id"],
         document_ref=payload["document_ref"],
         initial_request=payload["initial_request"],
         source_versions=payload.get("source_versions", {}),
+        intake_plan=payload["intake_plan"],
         language=payload.get("language", "ru"),
         initial_turn=InitialTurn.model_validate(payload["initial_turn"]),
     )
@@ -304,7 +309,7 @@ def _handle_session_status(private_root_arg: str | None, prd_id: str) -> int:
         "contract_hash": state.contract_hash,
         "boundary_version": state.boundary_register.version,
         "metric_state": state.metric.state.value if state.metric else None,
-        "intake_topic": state.intake_topic.value if state.intake_topic else None,
+        "intake_topic": state.intake_topic,
         "question_id": state.current_question_id,
         "decision_key": state.current_decision_key,
         "revision_context": state.revision_context.model_dump(mode="json")
@@ -320,7 +325,12 @@ def _handle_intake_status(private_root_arg: str | None, prd_id: str) -> int:
     _print_json(
         {
             "status": "ok",
-            "topic": state.intake_topic.value if state.intake_topic else None,
+            "intake_status": state.intake_status.value,
+            "topic": state.intake_topic,
+            "plan": [item.model_dump(mode="json") for item in state.intake_plan],
+            "open_plan_items": [
+                item.model_dump(mode="json") for item in open_intake_plan_items(state)
+            ],
             "questions": [item.model_dump(mode="json") for item in state.intake_questions],
             "answers": [item.model_dump(mode="json") for item in state.intake_answers],
             "boundary_register": state.boundary_register.model_dump(mode="json"),
@@ -339,7 +349,7 @@ def _handle_intake_question(private_root_arg: str | None, prd_id: str, file_path
     _print_json(
         {
             "status": "ok",
-            "topic": state.intake_topic.value if state.intake_topic else None,
+            "topic": state.intake_topic,
             "question_id": state.current_question_id,
             "decision_key": state.current_decision_key,
         }
@@ -357,7 +367,7 @@ def _handle_intake_answer(private_root_arg: str | None, prd_id: str, file_path: 
     _print_json(
         {
             "status": "ok",
-            "topic": state.intake_topic.value if state.intake_topic else None,
+            "topic": state.intake_topic,
             "boundary_version": state.boundary_register.version,
         }
     )

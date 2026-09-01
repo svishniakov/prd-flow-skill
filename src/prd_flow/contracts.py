@@ -46,15 +46,8 @@ class ProcessStage(StrEnum):
     BLOCKED = "blocked"
 
 
-class IntakeTopic(StrEnum):
-    AUDIENCE_PROBLEM_OUTCOME = "audience_problem_outcome"
-    SCOPE = "scope"
-    PRIMARY_SCENARIO = "primary_scenario"
-    RULES_AND_BRANCHES = "rules_and_branches"
-    EXCEPTIONS = "exceptions"
-    METRICS = "metrics"
-    NON_FUNCTIONAL = "non_functional"
-    FINAL_REVIEW = "final_review"
+class IntakeStatus(StrEnum):
+    IN_PROGRESS = "in_progress"
 
 
 class CheckStatus(StrEnum):
@@ -251,9 +244,23 @@ class ProductBoundaryRegister(StrictModel):
     used_decision_keys: list[str] = Field(default_factory=list)
 
 
+class IntakePlanItem(StrictModel):
+    decision_key: str
+    topic: str
+    intent: str
+    source: str
+
+    @model_validator(mode="after")
+    def validate_required_text(self) -> IntakePlanItem:
+        for field in ("decision_key", "topic", "intent", "source"):
+            if not getattr(self, field).strip():
+                raise ValueError(f"intake plan item {field} is required")
+        return self
+
+
 class IntakeQuestionRecord(StrictModel):
     question_id: str
-    topic: IntakeTopic
+    topic: str
     decision_key: str
     context: str
     decision: str
@@ -287,7 +294,7 @@ class IntakeQuestionRecord(StrictModel):
 class IntakeAnswerRecord(StrictModel):
     answer_id: str
     question_id: str
-    topic: IntakeTopic
+    topic: str
     decision_key: str
     answer_text: str
     normalized_answer: str | None = None
@@ -506,7 +513,9 @@ class SessionState(StrictModel):
     template_hash: str | None = None
     contract_hash: str | None = None
     source_versions: dict[SourceName, str] = Field(default_factory=dict)
-    intake_topic: IntakeTopic | None = None
+    intake_topic: str | None = None
+    intake_plan: list[IntakePlanItem] = Field(default_factory=list)
+    intake_status: IntakeStatus = IntakeStatus.IN_PROGRESS
     current_question_id: str | None = None
     current_decision_key: str | None = None
     intake_questions: list[IntakeQuestionRecord] = Field(default_factory=list)
@@ -537,6 +546,16 @@ class SessionState(StrictModel):
         if value is None:
             return value
         return _validate_sha256(value)
+
+    @field_validator("intake_plan")
+    @classmethod
+    def plan_decision_keys_must_be_unique(
+        cls, value: list[IntakePlanItem]
+    ) -> list[IntakePlanItem]:
+        keys = [item.decision_key for item in value]
+        if len(set(keys)) != len(keys):
+            raise ValueError("intake plan decision keys must be unique")
+        return value
 
     @model_validator(mode="after")
     def validate_document_state(self) -> SessionState:

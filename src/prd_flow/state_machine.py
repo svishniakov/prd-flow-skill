@@ -13,8 +13,8 @@ from prd_flow.contracts import (
     DocumentBasis,
     InitialTurn,
     IntakeAnswerRecord,
+    IntakePlanItem,
     IntakeQuestionRecord,
-    IntakeTopic,
     MetricState,
     NextAction,
     OpenQuestion,
@@ -51,18 +51,6 @@ CURRENT_OR_ALLOWED_SKIP = {
     CheckStatus.SKIPPED_UNAVAILABLE,
     CheckStatus.SKIPPED_TECHNICAL_ERROR,
 }
-
-INTAKE_TOPIC_ORDER = (
-    IntakeTopic.AUDIENCE_PROBLEM_OUTCOME,
-    IntakeTopic.SCOPE,
-    IntakeTopic.PRIMARY_SCENARIO,
-    IntakeTopic.RULES_AND_BRANCHES,
-    IntakeTopic.EXCEPTIONS,
-    IntakeTopic.METRICS,
-    IntakeTopic.NON_FUNCTIONAL,
-    IntakeTopic.FINAL_REVIEW,
-)
-
 
 class StateTransitionError(RuntimeError):
     pass
@@ -220,14 +208,10 @@ def _validate_revision_provenance(
 def is_intake_complete(state: SessionState) -> bool:
     if state.current_question_id is not None or state.current_decision_key is not None:
         return False
-    answered_topics = {
-        item.topic
-        for item in state.intake_questions
-        if item.status == "answered" and item.answer_id is not None
-    }
-    if len(answered_topics) < len(INTAKE_TOPIC_ORDER):
+    if not state.intake_plan:
         return False
-    return all(topic in answered_topics for topic in INTAKE_TOPIC_ORDER)
+    closed = set(state.used_decision_keys)
+    return all(item.decision_key in closed for item in state.intake_plan)
 
 
 def require_completed_intake(state: SessionState) -> None:
@@ -244,10 +228,14 @@ def create_session_state(
     document_ref: str,
     initial_request: str,
     source_versions: dict,
+    intake_plan: list[IntakePlanItem] | list[dict],
     initial_turn: InitialTurn | dict | None = None,
     language: str = "ru",
     now: datetime | None = None,
 ) -> SessionState:
+    plan = [IntakePlanItem.model_validate(item) for item in intake_plan]
+    if not plan:
+        raise StateTransitionError("session creation requires a non-empty intake plan")
     state = SessionState(
         session_id=session_id,
         prd_id=prd_id,
@@ -256,6 +244,7 @@ def create_session_state(
         stage=ProcessStage.INTAKE,
         next_action=NextAction.ASK_USER,
         source_versions=source_versions,
+        intake_plan=plan,
         boundary_register=ProductBoundaryRegister(original_request=initial_request),
         updated_at=now or datetime.now(UTC),
     )
@@ -937,26 +926,28 @@ def _fresh_devils_advocate_cycle(boundary_version: int) -> DevilsAdvocateCycle:
     return DevilsAdvocateCycle(boundary_version=boundary_version)
 
 
-def next_intake_topic(state: SessionState) -> IntakeTopic | None:
-    if state.intake_topic is not None and state.current_decision_key is not None:
-        return state.intake_topic
-    answered = {item.topic for item in state.intake_questions if item.status == "answered"}
-    for topic in INTAKE_TOPIC_ORDER:
-        if topic not in answered:
-            return topic
-    return None
+def intake_plan_item(state: SessionState, decision_key: str) -> IntakePlanItem | None:
+    return next(
+        (item for item in state.intake_plan if item.decision_key == decision_key),
+        None,
+    )
+
+
+def open_intake_plan_items(state: SessionState) -> list[IntakePlanItem]:
+    closed = set(state.used_decision_keys)
+    return [item for item in state.intake_plan if item.decision_key not in closed]
 
 
 def register_intake_question(state: SessionState, question: IntakeQuestionRecord) -> SessionState:
-    expected = next_intake_topic(state)
-    if expected is None:
-        raise StateTransitionError("intake is already complete")
     if state.current_question_id is not None or any(
         item.status == "pending" for item in state.intake_questions
     ):
         raise StateTransitionError("an intake question is already pending")
-    if expected is not None and question.topic is not expected:
-        raise StateTransitionError("intake question is not for the current topic")
+    planned = intake_plan_item(state, question.decision_key)
+    if planned is None:
+        raise StateTransitionError("intake question does not reference an intake plan item")
+    if question.topic != planned.topic:
+        raise StateTransitionError("intake question topic does not match its intake plan item")
     if question.decision_key in state.used_decision_keys:
         raise StateTransitionError("decision key is already closed")
     if any(
@@ -995,7 +986,7 @@ def register_intake_answer(
         raise StateTransitionError("unknown intake question")
     if question.status == "superseded":
         raise StateTransitionError("cannot answer a superseded question")
-    if answer.topic is not question.topic:
+    if answer.topic != question.topic:
         raise StateTransitionError("answer topic does not match question topic")
     if answer.decision_key != question.decision_key:
         raise StateTransitionError("answer decision key does not match question")
@@ -1072,13 +1063,6 @@ def register_intake_answer(
     ]
     boundary_payload["used_decision_keys"] = list(dict.fromkeys(used_decision_keys))
     boundary_register = ProductBoundaryRegister.model_validate(boundary_payload)
-    next_topic = None
-    for topic in INTAKE_TOPIC_ORDER:
-        if topic == question.topic:
-            continue
-        if topic not in {item.topic for item in updated_questions if item.status == "answered"}:
-            next_topic = topic
-            break
     return _touch(
         state,
         boundary_register=boundary_register,
@@ -1087,7 +1071,7 @@ def register_intake_answer(
         used_decision_keys=list(dict.fromkeys([*state.used_decision_keys, answer.decision_key])),
         current_question_id=None,
         current_decision_key=None,
-        intake_topic=next_topic,
+        intake_topic=None,
     )
 
 

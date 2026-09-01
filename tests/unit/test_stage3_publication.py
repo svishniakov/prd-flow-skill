@@ -10,7 +10,6 @@ from prd_flow.contracts import (
     InitialTurn,
     IntakeAnswerRecord,
     IntakeQuestionRecord,
-    IntakeTopic,
     MetricDefinition,
     MetricSource,
     MetricState,
@@ -157,7 +156,7 @@ def _approved_state(
 
 
 def _intake_question(
-    topic: IntakeTopic,
+    topic: str,
     index: int,
     *,
     changed_fields: list[str] | None = None,
@@ -175,7 +174,7 @@ def _intake_question(
 
 
 def _intake_answer(
-    topic: IntakeTopic,
+    topic: str,
     index: int,
     *,
     changed_fields: list[str] | None = None,
@@ -205,12 +204,12 @@ def _completed_intake_state() -> object:
         },
         initial_turn=InitialTurn(
             question=_intake_question(
-                IntakeTopic.AUDIENCE_PROBLEM_OUTCOME,
+                "audience_problem_outcome",
                 1,
                 changed_fields=["audience", "problem", "expected_outcome"],
             ),
             answer=_intake_answer(
-                IntakeTopic.AUDIENCE_PROBLEM_OUTCOME,
+                "audience_problem_outcome",
                 1,
                 changed_fields=["audience", "problem", "expected_outcome"],
                 boundary_updates={
@@ -228,13 +227,13 @@ def _completed_intake_state() -> object:
     )
     for index, topic in enumerate(
         [
-            IntakeTopic.SCOPE,
-            IntakeTopic.PRIMARY_SCENARIO,
-            IntakeTopic.RULES_AND_BRANCHES,
-            IntakeTopic.EXCEPTIONS,
-            IntakeTopic.METRICS,
-            IntakeTopic.NON_FUNCTIONAL,
-            IntakeTopic.FINAL_REVIEW,
+            "scope",
+            "primary_scenario",
+            "rules_and_branches",
+            "exceptions",
+            "metrics",
+            "non_functional",
+            "final_review",
         ],
         start=2,
     ):
