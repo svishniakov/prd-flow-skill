@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class StrictModel(BaseModel):
@@ -48,6 +48,10 @@ class ProcessStage(StrEnum):
 
 class IntakeStatus(StrEnum):
     IN_PROGRESS = "in_progress"
+    AWAITING_SCOPE_CHOICE = "awaiting_scope_choice"
+    DRY_RUN = "dry_run"
+    COMPLETE = "complete"
+    BLOCKED = "blocked"
 
 
 class CheckStatus(StrEnum):
@@ -70,6 +74,7 @@ class RoleName(StrEnum):
 class NextAction(StrEnum):
     ASK_USER = "ask-user"
     SYNC_CANONICAL_SOURCES = "sync-canonical-sources"
+    RUN_PRD_DRY_RUN = "run-prd-dry-run"
     SAVE_REVISION = "save-revision"
     RUN_TEMPLATE_CHECK = "run-template-check"
     RUN_LANGUAGE_REVIEW = "run-language-review"
@@ -241,20 +246,153 @@ class ProductBoundaryRegister(StrictModel):
     forbidden_assumptions: list[str] = Field(default_factory=list)
     answer_links: dict[str, list[str]] = Field(default_factory=dict)
     answered_question_ids: list[str] = Field(default_factory=list)
-    used_decision_keys: list[str] = Field(default_factory=list)
 
 
-class IntakePlanItem(StrictModel):
-    decision_key: str
-    topic: str
-    intent: str
-    source: str
+class InputContextSnapshot(StrictModel):
+    original_request: str
+    source_ref: str | None = None
+    source_kind: Literal["user", "jira"] = "user"
 
     @model_validator(mode="after")
-    def validate_required_text(self) -> IntakePlanItem:
-        for field in ("decision_key", "topic", "intent", "source"):
-            if not getattr(self, field).strip():
-                raise ValueError(f"intake plan item {field} is required")
+    def validate_original_request(self) -> InputContextSnapshot:
+        if not self.original_request.strip():
+            raise ValueError("input context snapshot requires original_request")
+        return self
+
+
+class ProductScope(StrictModel):
+    scope_id: str
+    boundary_summary: str
+    status: Literal["active", "deferred", "discarded"] = "active"
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> ProductScope:
+        if not self.scope_id.strip():
+            raise ValueError("scope id is required")
+        if not self.boundary_summary.strip():
+            raise ValueError("scope boundary summary is required")
+        return self
+
+
+class QuestionnaireItem(StrictModel):
+    question_id: str
+    decision_key: str
+    scope_id: str
+    intent: str
+    status: Literal["open", "answered", "not_applicable", "replaced"] = "open"
+    ask_count: int = 0
+    question_text: str | None = None
+    answer_id: str | None = None
+
+    @model_validator(mode="after")
+    def validate_questionnaire_item(self) -> QuestionnaireItem:
+        if not self.question_id.strip():
+            raise ValueError("question id is required")
+        if not self.decision_key.strip():
+            raise ValueError("decision key is required")
+        if not self.scope_id.strip():
+            raise ValueError("scope id is required")
+        if not self.intent.strip():
+            raise ValueError("intent is required")
+        if self.ask_count < 0 or self.ask_count > 2:
+            raise ValueError("ask_count must be between 0 and 2")
+        if self.question_text is not None and not self.question_text.strip():
+            raise ValueError("question text cannot be blank")
+        if self.answer_id is not None and not self.answer_id.strip():
+            raise ValueError("answer id cannot be blank")
+        return self
+
+
+class AnswerRecord(StrictModel):
+    answer_id: str
+    decision_key: str
+    scope_id: str
+    answer_text: str
+    status: Literal["active", "superseded"] = "active"
+    source_turn_id: str | None = None
+    question_id: str | None = None
+
+    @model_validator(mode="after")
+    def validate_answer_record(self) -> AnswerRecord:
+        if not self.answer_id.strip():
+            raise ValueError("answer id is required")
+        if not self.decision_key.strip():
+            raise ValueError("decision key is required")
+        if not self.scope_id.strip():
+            raise ValueError("scope id is required")
+        if not self.answer_text.strip():
+            raise ValueError("answer text is required")
+        if self.source_turn_id is not None and not self.source_turn_id.strip():
+            raise ValueError("source turn id cannot be blank")
+        if self.question_id is not None and not self.question_id.strip():
+            raise ValueError("question id cannot be blank")
+        return self
+
+
+class ScopeBoundaryDecision(StrictModel):
+    scope_id: str
+    decision: Literal["owned_behavior", "dependency_only", "separate_scope"]
+    action: Literal["continue_current", "switch", "discard"] | None = None
+    source_answer_id: str | None = None
+    details: str | None = None
+
+    @model_validator(mode="after")
+    def validate_scope_boundary_decision(self) -> ScopeBoundaryDecision:
+        if not self.scope_id.strip():
+            raise ValueError("scope id is required")
+        if self.source_answer_id is not None and not self.source_answer_id.strip():
+            raise ValueError("source answer id cannot be blank")
+        if self.details is not None and not self.details.strip():
+            raise ValueError("decision details cannot be blank")
+        return self
+
+
+class DryRunResult(StrictModel):
+    scope_id: str
+    boundary_version: int = Field(ge=1)
+    active_answer_ids: list[str] = Field(default_factory=list)
+    context_hash: str
+    projection_hash: str
+    candidate_hash: str
+    status: Literal["passed", "failed"] = "failed"
+    gaps: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_dry_run_result(self) -> DryRunResult:
+        if not self.scope_id.strip():
+            raise ValueError("scope id is required")
+        if not self.context_hash.strip():
+            raise ValueError("context hash is required")
+        if not self.projection_hash.strip():
+            raise ValueError("projection hash is required")
+        if not self.candidate_hash.strip():
+            raise ValueError("candidate hash is required")
+        if self.status == "failed" and not self.gaps:
+            raise ValueError("failed dry run requires gaps")
+        return self
+
+
+class DryRunGenerationPacket(StrictModel):
+    scope_id: str
+    boundary_version: int = Field(ge=1)
+    context_hash: str
+    projection_hash: str
+    candidate_hash: str
+    active_answer_ids: list[str] = Field(default_factory=list)
+    gaps: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_dry_run_generation_packet(self) -> DryRunGenerationPacket:
+        if not self.scope_id.strip():
+            raise ValueError("scope id is required")
+        if self.boundary_version < 1:
+            raise ValueError("boundary version is required")
+        if not self.context_hash.strip():
+            raise ValueError("context hash is required")
+        if not self.projection_hash.strip():
+            raise ValueError("projection hash is required")
+        if not self.candidate_hash.strip():
+            raise ValueError("candidate hash is required")
         return self
 
 
@@ -300,6 +438,7 @@ class IntakeAnswerRecord(StrictModel):
     normalized_answer: str | None = None
     changed_boundary_fields: list[str] = Field(default_factory=list)
     boundary_updates: dict[str, Any] = Field(default_factory=dict)
+    scope_boundary_decision: ScopeBoundaryDecision | None = None
     status: Literal["pending", "answered", "superseded"] = "answered"
     answered_at: datetime | None = None
     supersedes_answer_id: str | None = None
@@ -325,6 +464,23 @@ class InitialTurn(StrictModel):
         if self.question.decision_key != self.answer.decision_key:
             raise ValueError("initial turn question and answer must share decision_key")
         return self
+
+
+class SessionCreatePayload(StrictModel):
+    session_id: str
+    prd_id: str
+    document_ref: str
+    initial_request: str
+    source_versions: dict[SourceName, str] = Field(default_factory=dict)
+    language: str = "ru"
+    initial_turn: InitialTurn | None = None
+
+    @field_validator("session_id", "prd_id", "document_ref", "initial_request", "language")
+    @classmethod
+    def required_text_must_not_be_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("value cannot be blank")
+        return value
 
 
 class RevisionContext(StrictModel):
@@ -502,6 +658,13 @@ class SessionState(StrictModel):
     prd_id: str
     document_ref: str
     language: str = "ru"
+    input_context_snapshot: InputContextSnapshot
+    active_scope_id: str
+    product_scopes: list[ProductScope] = Field(default_factory=list)
+    questionnaire_items: list[QuestionnaireItem] = Field(default_factory=list)
+    answer_records: list[AnswerRecord] = Field(default_factory=list)
+    scope_boundary_decisions: list[ScopeBoundaryDecision] = Field(default_factory=list)
+    dry_run_result: DryRunResult | None = None
     prd_status: PrdStatus | None = None
     stage: ProcessStage = ProcessStage.SETUP
     next_action: NextAction = NextAction.ASK_USER
@@ -514,13 +677,11 @@ class SessionState(StrictModel):
     contract_hash: str | None = None
     source_versions: dict[SourceName, str] = Field(default_factory=dict)
     intake_topic: str | None = None
-    intake_plan: list[IntakePlanItem] = Field(default_factory=list)
     intake_status: IntakeStatus = IntakeStatus.IN_PROGRESS
     current_question_id: str | None = None
     current_decision_key: str | None = None
     intake_questions: list[IntakeQuestionRecord] = Field(default_factory=list)
     intake_answers: list[IntakeAnswerRecord] = Field(default_factory=list)
-    used_decision_keys: list[str] = Field(default_factory=list)
     consumed_product_answer_ids: list[str] = Field(default_factory=list)
     boundary_register: ProductBoundaryRegister
     metric: MetricDefinition | None = None
@@ -547,16 +708,6 @@ class SessionState(StrictModel):
             return value
         return _validate_sha256(value)
 
-    @field_validator("intake_plan")
-    @classmethod
-    def plan_decision_keys_must_be_unique(
-        cls, value: list[IntakePlanItem]
-    ) -> list[IntakePlanItem]:
-        keys = [item.decision_key for item in value]
-        if len(set(keys)) != len(keys):
-            raise ValueError("intake plan decision keys must be unique")
-        return value
-
     @model_validator(mode="after")
     def validate_document_state(self) -> SessionState:
         if self.prd_revision == 0 and self.document_revision:
@@ -577,6 +728,34 @@ class SessionState(StrictModel):
             raise ValueError("document_hash is required after the first saved revision")
         if self.document_revision == 0 and self.prd_status is not None:
             raise ValueError("prd_status must be empty before the first saved revision")
+        active_scopes = [scope for scope in self.product_scopes if scope.status == "active"]
+        if len(active_scopes) != 1:
+            raise ValueError("exactly one active scope is required")
+        if self.active_scope_id != active_scopes[0].scope_id:
+            raise ValueError("active_scope_id must match the active scope")
+        scope_ids = [scope.scope_id for scope in self.product_scopes]
+        if len(set(scope_ids)) != len(scope_ids):
+            raise ValueError("scope ids must be unique")
+        questionnaire_keys = [item.decision_key for item in self.questionnaire_items]
+        if len(set(questionnaire_keys)) != len(questionnaire_keys):
+            raise ValueError("questionnaire decision keys must be unique")
+        if any(item.scope_id not in scope_ids for item in self.questionnaire_items):
+            raise ValueError("questionnaire items must belong to a known scope")
+        if any(item.ask_count > 2 for item in self.questionnaire_items):
+            raise ValueError("questionnaire ask_count must not exceed two")
+        if any(item.ask_count < 0 for item in self.questionnaire_items):
+            raise ValueError("questionnaire ask_count cannot be negative")
+        if any(record.scope_id not in scope_ids for record in self.answer_records):
+            raise ValueError("answer records must belong to a known scope")
+        active_answers = [record for record in self.answer_records if record.status == "active"]
+        if len({record.decision_key for record in active_answers}) != len(active_answers):
+            raise ValueError("only one active answer is allowed per decision key")
+        if any(
+            decision.scope_id not in scope_ids for decision in self.scope_boundary_decisions
+        ):
+            raise ValueError("scope boundary decisions must belong to a known scope")
+        if self.dry_run_result is not None and self.dry_run_result.scope_id not in scope_ids:
+            raise ValueError("dry run scope must be known")
         return self
 
 

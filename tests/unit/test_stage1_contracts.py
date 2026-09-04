@@ -6,17 +6,24 @@ import pytest
 from pydantic import ValidationError
 
 from prd_flow.contracts import (
+    AnswerRecord,
     ChiefArchitectBasis,
     DocumentBasis,
+    DryRunResult,
+    InputContextSnapshot,
+    IntakeStatus,
     PrdStatus,
     ProcessStage,
     ProductBoundaryRegister,
     ProductReviewBasis,
+    ProductScope,
     PublicationApproval,
     PublicationOperation,
+    QuestionnaireItem,
     RevisionContext,
     RoleLaunchRecord,
     RoleName,
+    ScopeBoundaryDecision,
     SessionState,
 )
 
@@ -81,6 +88,15 @@ def test_session_state_forbids_unknown_fields() -> None:
         "session_id": "session-1",
         "prd_id": "prd-1",
         "document_ref": "doc-ref",
+        "input_context_snapshot": {"original_request": "Need PRD"},
+        "active_scope_id": "scope-1",
+        "product_scopes": [
+            {
+                "scope_id": "scope-1",
+                "boundary_summary": "Need PRD",
+                "status": "active",
+            }
+        ],
         "boundary_register": {"original_request": "Need PRD"},
         "updated_at": datetime.now(UTC).isoformat(),
         "unknown": "rejected",
@@ -88,6 +104,49 @@ def test_session_state_forbids_unknown_fields() -> None:
 
     with pytest.raises(ValidationError):
         SessionState.model_validate(payload)
+
+
+@pytest.mark.ac("AC-STATE-01")
+def test_session_state_requires_snapshot_and_active_scope() -> None:
+    with pytest.raises(ValidationError):
+        SessionState.model_validate(
+            {
+                "session_id": "session-1",
+                "prd_id": "prd-1",
+                "document_ref": "doc-ref",
+                "product_scopes": [
+                    {
+                        "scope_id": "scope-1",
+                        "boundary_summary": "Need PRD",
+                        "status": "active",
+                    }
+                ],
+                "boundary_register": {"original_request": "Need PRD"},
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+        )
+
+
+@pytest.mark.ac("AC-STATE-01")
+def test_session_state_requires_active_scope_id() -> None:
+    with pytest.raises(ValidationError):
+        SessionState.model_validate(
+            {
+                "session_id": "session-1",
+                "prd_id": "prd-1",
+                "document_ref": "doc-ref",
+                "input_context_snapshot": {"original_request": "Need PRD"},
+                "product_scopes": [
+                    {
+                        "scope_id": "scope-1",
+                        "boundary_summary": "Need PRD",
+                        "status": "active",
+                    }
+                ],
+                "boundary_register": {"original_request": "Need PRD"},
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+        )
 
 
 @pytest.mark.ac("AC-STATE-05")
@@ -108,15 +167,91 @@ def test_legacy_draft_status_and_removed_roles_are_rejected() -> None:
         PrdStatus("draft")
     with pytest.raises(ValueError):
         RoleName("documenter")
+    with pytest.raises(ValueError):
+        IntakeStatus("unknown")
     with pytest.raises(ValidationError):
         SessionState(
             session_id="session-1",
             prd_id="prd-1",
             document_ref="doc-ref",
+            input_context_snapshot=InputContextSnapshot(original_request="Need PRD"),
+            active_scope_id="scope-1",
+            product_scopes=[
+                ProductScope(
+                    scope_id="scope-1",
+                    boundary_summary="Need PRD",
+                    status="active",
+                )
+            ],
             prd_status=PrdStatus.REVIEW,
             stage=ProcessStage.INTAKE,
             boundary_register=ProductBoundaryRegister(original_request="Need PRD"),
             updated_at=datetime.now(UTC),
+        )
+
+
+@pytest.mark.ac("AC-STATE-01")
+def test_scope_boundary_decisions_must_reference_known_scope() -> None:
+    with pytest.raises(ValidationError):
+        SessionState(
+            session_id="session-1",
+            prd_id="prd-1",
+            document_ref="doc-ref",
+            input_context_snapshot=InputContextSnapshot(original_request="Need PRD"),
+            active_scope_id="scope-1",
+            product_scopes=[
+                ProductScope(
+                    scope_id="scope-1",
+                    boundary_summary="Need PRD",
+                    status="active",
+                )
+            ],
+            scope_boundary_decisions=[
+                ScopeBoundaryDecision(
+                    scope_id="scope-2",
+                    decision="separate_scope",
+                    details="Outside current scope",
+                )
+            ],
+            boundary_register=ProductBoundaryRegister(original_request="Need PRD"),
+            updated_at=datetime.now(UTC),
+        )
+
+
+def test_new_intake_contract_models_validate_scope_and_answer_rules() -> None:
+    with pytest.raises(ValidationError):
+        InputContextSnapshot(original_request="   ")
+    with pytest.raises(ValidationError):
+        QuestionnaireItem(
+            question_id="q-1",
+            decision_key="decision-1",
+            scope_id="scope-1",
+            intent="Need a decision",
+            ask_count=3,
+        )
+    with pytest.raises(ValidationError):
+        AnswerRecord(
+            answer_id="a-1",
+            decision_key="decision-1",
+            scope_id="scope-1",
+            answer_text="",
+        )
+    with pytest.raises(ValidationError):
+        ScopeBoundaryDecision(
+            scope_id="scope-1",
+            decision="separate_scope",
+            source_answer_id="",
+        )
+    with pytest.raises(ValidationError):
+        DryRunResult(
+            scope_id="scope-1",
+            boundary_version=1,
+            active_answer_ids=[],
+            context_hash="sha256:" + "a" * 64,
+            projection_hash="sha256:" + "b" * 64,
+            candidate_hash="sha256:" + "c" * 64,
+            status="failed",
+            gaps=[],
         )
 
 

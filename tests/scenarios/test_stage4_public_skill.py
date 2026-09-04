@@ -1,13 +1,37 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from prd_flow.cli import EntryScenario, build_parser, detect_entry_scenario
+from prd_flow.contracts import SessionCreatePayload
 from prd_flow.paths import prepared_runtime_command
+
+PUBLIC_CONTRACT_FILES = (
+    Path("SKILL.md"),
+    Path("agents/orchestrator.md"),
+    Path("references/workflow.md"),
+    Path("references/quality-gates.md"),
+)
+
+
+def _public_contract_text() -> str:
+    return "\n".join(path.read_text(encoding="utf-8") for path in PUBLIC_CONTRACT_FILES)
+
+
+def _documented_session_payloads() -> list[tuple[Path, dict]]:
+    payloads: list[tuple[Path, dict]] = []
+    for path in (Path("agents/orchestrator.md"), Path("references/workflow.md")):
+        text = path.read_text(encoding="utf-8")
+        for match in re.finditer(r"```json\n(.*?)\n```", text, flags=re.DOTALL):
+            payload = json.loads(match.group(1))
+            if {"session_id", "prd_id", "document_ref", "initial_request"} <= set(payload):
+                payloads.append((path, payload))
+    return payloads
 
 
 @pytest.mark.ac("AC-ENTRY-01")
@@ -85,7 +109,13 @@ def test_route_entry_command_treats_jira_url_token_as_create() -> None:
 @pytest.mark.ac("AC-ENTRY-01")
 def test_runtime_command_runs_from_arbitrary_directory(tmp_path) -> None:
     command = prepared_runtime_command(Path.cwd(), "pre-check")
-    result = subprocess.run(command, cwd=tmp_path, check=True, capture_output=True, text=True)
+    result = subprocess.run(
+        command + ["--private-root", str(tmp_path / "private")],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
     assert json.loads(result.stdout)["status"] == "ok"
 
@@ -96,7 +126,7 @@ def test_runtime_command_runs_from_symlinked_skill(tmp_path) -> None:
     link.symlink_to(Path.cwd(), target_is_directory=True)
 
     result = subprocess.run(
-        prepared_runtime_command(link, "pre-check"),
+        prepared_runtime_command(link, "pre-check") + ["--private-root", str(tmp_path / "private")],
         cwd=tmp_path,
         check=True,
         capture_output=True,
@@ -121,7 +151,8 @@ def test_cli_exposes_exact_fixed_command_set() -> None:
         "intake-status",
         "intake-question",
         "intake-answer",
-        "initialize-prd",
+        "scope-select",
+        "prd-dry-run",
         "check-template",
         "save-prd",
         "record-check",
@@ -129,3 +160,87 @@ def test_cli_exposes_exact_fixed_command_set() -> None:
         "prepare-publication",
         "record-publication",
     }
+
+
+@pytest.mark.ac("AC-INTAKE-01")
+@pytest.mark.ac("AC-INTAKE-02")
+@pytest.mark.ac("AC-INTAKE-03")
+def test_public_contracts_define_bootstrap_recovery_hard_gate() -> None:
+    text = _public_contract_text()
+
+    assert "SessionCreatePayload" not in Path("SKILL.md").read_text(encoding="utf-8")
+    assert '"session_id"' in text
+    assert '"prd_id"' in text
+    assert '"document_ref"' in text
+    assert '"initial_request"' in text
+    assert '"initial_turn"' in text
+    assert "schema v4 session" in text
+    assert "одну начальную запись и до трёх retry" in text
+    assert "следующий вопрос" in text
+    assert "source sync" in text
+    assert "artifact mutation" in Path("SKILL.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.ac("AC-INTAKE-02")
+@pytest.mark.ac("AC-INTAKE-03")
+def test_documented_session_create_payload_matches_runtime_contract() -> None:
+    payloads = _documented_session_payloads()
+
+    assert {path.as_posix() for path, _ in payloads} == {
+        "agents/orchestrator.md",
+        "references/workflow.md",
+    }
+    for _, payload in payloads:
+        model = SessionCreatePayload.model_validate(payload)
+        assert model.initial_turn is not None
+        assert model.initial_turn.question.question_id == model.initial_turn.answer.question_id
+        assert model.initial_turn.question.decision_key == model.initial_turn.answer.decision_key
+
+
+@pytest.mark.ac("AC-INTAKE-11")
+@pytest.mark.ac("AC-INTAKE-12")
+@pytest.mark.ac("AC-INTAKE-13")
+@pytest.mark.ac("AC-INTAKE-15")
+def test_public_contracts_require_active_only_dry_run_basis() -> None:
+    text = _public_contract_text()
+
+    assert "active-only projection" in text
+    assert "Первая редакция `prd.md` не пишется напрямую" in text
+    assert "private candidate" in text
+    assert "active PRD gate" in text
+    assert "продуктовой правке" in text
+    assert "dry-run basis" in text
+    assert "downstream gates аннулируются" in text
+
+
+@pytest.mark.ac("AC-INTAKE-05")
+@pytest.mark.ac("AC-INTAKE-14")
+@pytest.mark.ac("AC-INTAKE-16")
+def test_public_contracts_reject_fail_open_and_removed_surfaces() -> None:
+    text = _public_contract_text()
+
+    assert "Чат разрешён только чтобы восстановить первый ответ после bootstrap-сбоя" in text
+    assert "Не продолжай интервью из памяти чата" in text
+    assert "schema v3" in text
+    assert "С какой продуктовой задачей работаем?" in text
+
+    forbidden = (
+        "intake_plan",
+        "service profile",
+        "профиль сервиса",
+        "parent_decision_key",
+        "lineage_id",
+        "С каким сервисом работаем?",
+        "automatic second PRD",
+        "старый UAT gate",
+        "deferred scopes",
+        "полный Q&A",
+        "полную историю ответов",
+        "полной истории ответов",
+        "истории ответов",
+        "список отложенных scope",
+        "отложенных scope",
+        "intake-review",
+    )
+    for phrase in forbidden:
+        assert phrase not in text

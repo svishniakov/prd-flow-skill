@@ -4,7 +4,7 @@ PRD Flow работает с одним пользователем, одним P
 
 ## Входы
 
-- `CREATE` - `$prd-flow <idea>` или `$prd-flow https://<site>.atlassian.net/browse/<KEY>`.
+- `CREATE` - `$prd-flow <идея>` или `$prd-flow https://<site>.atlassian.net/browse/<KEY>`.
 - `$prd-flow <ссылка или путь>` - проверить существующий PRD.
 - `$prd-flow Продолжи работу над <prd-id>` - восстановить незавершённую работу.
 - `$prd-flow sync canonical sources` - обновить канонические источники без проверки PRD.
@@ -14,38 +14,86 @@ PRD Flow работает с одним пользователем, одним P
 ## Основной путь
 
 1. Senior iGaming Product Manager классифицирует вход.
-2. Для обычного CREATE запускается один скрытый `pre-check`, затем ровно один вопрос из плана без служебного вступления.
-3. Для Jira CREATE выполняются один скрытый `pre-check`, затем ровно один `getJiraIssue` и ровно один вопрос из плана без служебного вступления.
-4. До первого CREATE-вопроса PRD Flow не трогает Confluence, canonical sources, version checks, snapshots, source files, `--help`, `rg --files`, plugins или Sequential Thinking.
+2. Для пустого CREATE задаётся ровно один вопрос: «С какой продуктовой задачей работаем?»
+3. Если пользователь уже дал постановку или ссылку, открыватель не задаётся. Первый видимый вопрос берётся из текущего контекста и должен быть первым нерешённым продуктовым вопросом.
+4. До первого CREATE-вопроса PRD Flow выполняет только `pre-check`. Он должен подтвердить runtime, schema v4, командный контракт и запись в private storage.
 5. Эти задержанные шаги применяются только к CREATE. REVIEW_EXISTING, RESUME и `sync canonical sources` сохраняют свой порядок работы с источниками.
-6. После первого ответа пользователя `session-create` принимает `intake_plan` и `initial_turn`, атомарно сохраняет план, первую пару «вопрос - ответ» и первое изменение границ.
-7. Потом Session Store продолжает или восстанавливает состояние, а Canonical Source Manager синхронизирует канонические источники.
-8. Senior iGaming Product Manager задаёт по одному вопросу, ведёт продуктовые границы и сам пишет новую редакцию PRD.
-9. `check-template` читает текущий `prd.md`, активный снимок PRD Template и текущие метрики, а результат пишет в `state.json`.
-10. AI Slops Hunter проверяет язык и не меняет продуктовый смысл.
-11. Devil's Advocate PM ищет продуктовые риски и раздувание границ.
-12. Sequential Thinking запускается один раз для основания проверки. Техническая недоступность не блокирует следующий этап.
-13. Пользователь подтверждает полное чтение точной редакции.
-14. Chief Architect возвращает `approve`, `approve-with-risks`, `reject` или `blocked`.
+6. После каждого ответа Senior iGaming Product Manager задаёт один вопрос или одно предупреждение о границе scope. Фиксированного плана вопросов, сервисной привязки и служебного журнала для пользователя нет.
+7. Если `pre-check` вернул code, первый вопрос не задаётся. Пользователь получает только доказанную причину и действие; советы про Python, окружение или skill допустимы только при соответствующем code.
+8. `session-create` сохраняет снимок входа, active scope и первый видимый продуктовый ход, если он уже есть. Для пустого CREATE первый ответ становится `initial_request`, а `initial_turn` не передаётся. Для CREATE с постановкой `initial_request` хранит исходный ввод, а `initial_turn` хранит первый продуктовый вопрос и ответ.
+9. После успешного `session-create` вызывается `intake-status`. Следующий вопрос строится только из сохранённого state и active-only projection.
+10. Потом Session Store продолжает или восстанавливает состояние, а Canonical Source Manager синхронизирует канонические источники.
+11. Senior iGaming Product Manager ведёт продуктовые границы и готовит private PRD candidate для `prd-dry-run`; пользовательский `prd.md` продвигает только runtime после актуального passed dry run. Последующие допустимые editorial revisions идут через `save-prd`.
+12. `check-template` читает текущий `prd.md`, активный снимок PRD Template и текущие метрики, а результат пишет в `state.json`.
+13. `intake-status` возвращает control state и active-only projection. В нём нет полного опросника, служебного журнала или скрытых списков scope.
+14. `prd-dry-run` создаёт первую редакцию PRD только после passed dry run и только из active-only projection.
+15. AI Slops Hunter проверяет язык и не меняет продуктовый смысл.
+16. Devil's Advocate PM ищет продуктовые риски и раздувание границ.
+17. Sequential Thinking запускается один раз для основания проверки. Техническая недоступность не блокирует следующий этап.
+18. Пользователь подтверждает полное чтение точной редакции.
+19. Chief Architect возвращает `approve`, `approve-with-risks`, `reject` или `blocked`.
 
 ## Первый ход
 
-Вопрос-открыватель задаётся только при пустом вызове, слово в слово: «С какой задачей работаем и в каком сервисе?» Если пользователь передал описание задачи или ссылку на неё, открыватель не задаётся, а первый видимый вопрос берётся из плана. Переспрашивать то, что пользователь написал сам или что прочитано из задачи, нельзя.
+Вопрос-открыватель задаётся только при пустом вызове, слово в слово: «С какой продуктовой задачей работаем?» Если пользователь передал описание задачи или ссылку на неё, открыватель не задаётся, а первый видимый вопрос берётся из текущего контекста. Переспрашивать то, что пользователь написал сам или что прочитано из задачи, нельзя.
 
-Первичный план опроса составляет Senior iGaming Product Manager из переданного контекста, прочитанной задачи, профиля сервиса и снимков канонических источников. Пункт плана несёт четыре поля.
+Первичный маршрут строится по ходу диалога. Никакого фиксированного плана вопросов нет. `session-create` сохраняет `InputContextSnapshot`, active scope, первый видимый продуктовый вопрос и первый ответ, если он уже существует. `intake-question` и `intake-answer` работают с одним актуальным вопросом за раз. `scope-select` принимает `continue_current`, `switch` или `discard`. `prd-dry-run` либо закрывает gaps, либо продвигает кандидат в `prd.md` со статусом `review`.
 
-- `decision_key` - устойчивый ключ решения, уникальный внутри плана.
-- `topic` - тема пункта. Свободная строка, тему называет модель.
-- `intent` - что этот пункт должен выяснить.
-- `source` - на чём пункт основан: переданный контекст, прочитанная задача, профиль сервиса или снимок канонического источника.
+Точный internal payload для `session-create`:
 
-`session-create` читает со стандартного ввода `session_id`, `prd_id`, `document_ref`, `source_versions`, `initial_request`, `intake_plan` и `initial_turn`. `initial_request` - исходный текст пользователя, а при пустом вызове его ответ на открыватель. Вопрос первого хода ссылается на пункт плана своим `decision_key`, и его `topic` совпадает с темой этого пункта.
+```json
+{
+  "session_id": "<stable-session-id>",
+  "prd_id": "<stable-prd-id>",
+  "document_ref": "<future-prd-ref>",
+  "initial_request": "<original-user-request-or-empty-create-answer>",
+  "source_versions": {},
+  "language": "ru",
+  "initial_turn": {
+    "question": {
+      "question_id": "q-1",
+      "topic": "audience_problem_outcome",
+      "decision_key": "audience-problem-outcome",
+      "context": "Need audience, problem and expected outcome before PRD.",
+      "decision": "Capture the first product boundary.",
+      "reason": "The PRD cannot be written without this product decision.",
+      "question_text": "<first-visible-product-question>",
+      "changed_boundary_fields": ["audience", "problem", "expected_outcome"]
+    },
+    "answer": {
+      "answer_id": "a-1",
+      "question_id": "q-1",
+      "topic": "audience_problem_outcome",
+      "decision_key": "audience-problem-outcome",
+      "answer_text": "<user-answer>",
+      "normalized_answer": "<normalized-user-answer>",
+      "changed_boundary_fields": ["audience", "problem", "expected_outcome"],
+      "boundary_updates": {
+        "audience": "<audience>",
+        "problem": "<problem>",
+        "expected_outcome": "<expected-outcome>"
+      }
+    },
+    "boundary_updates": {
+      "audience": "<audience>",
+      "problem": "<problem>",
+      "expected_outcome": "<expected-outcome>"
+    }
+  }
+}
+```
 
-Рантайм проверяет только ссылочную целостность и полноту записи. Пункт плана без любого из четырёх полей отклоняется, повторный `decision_key` внутри плана отклоняется, пустой план не принимается. Вопрос без пункта плана и ответ с чужим `question_id` или `decision_key` тоже отклоняются. Запись атомарна: сохраняются либо план, пара и изменение реестра целиком, либо ничего, и при отказе сессии не остаётся.
+`session_id`, `prd_id` и `document_ref` создаются один раз до первой попытки и сохраняются на весь recovery. Потерянный ответ CLI восстанавливается повторным вызовом с тем же payload. Если runtime нашёл уже сохранённую совпадающую сессию, это успешный idempotent replay. Если identity совпадает, а содержимое другое, `SESSION_CREATE_CONFLICT` не перезаписывает state.
 
-Рантайм не выбирает тему первого вопроса, не навязывает порядок пунктов, не ограничивает длину плана и не оценивает, уместен ли вопрос. Это решения модели.
+Bootstrap recovery начинается с первичного `session-create`. При `SESSION_CREATE_PAYLOAD_INVALID` пересобери payload по контракту. При временной файловой ошибке runtime уже делает одну начальную запись и до трёх retry; поверх этого не нужен второй слепой цикл. При ошибке, требующей действия, оставайся в recovery и покажи одно действие по code. До успешной schema v4 session разрешены только `pre-check`, подготовка окружения после согласия пользователя и повторный `session-create`. Следующий вопрос, source sync, `intake-question`, `intake-answer`, `scope-select`, `prd-dry-run`, PRD candidate, `prd.md`, task artifacts, роли и downstream-команды запрещены.
 
-Тем же правилом идут следующие вопросы сеанса. `intake-question` принимает вопрос, который ссылается на пункт плана. `intake-status` возвращает план, его открытые пункты, статус опроса, сохранённые вопросы и ответы. Состояние опроса читай оттуда, а не из памяти чата.
+Fast-forward работает как одна явная семантическая подсказка пользователя: если он говорит, что вопрос уже закрыт или ответ уже дан, не повторяй формулировку и переходи к следующему нерешённому продукту. Если основной вопрос и одно уточнение не дают ясности, считай это ambiguity rebase, пометь широкий пункт как `replaced` и перестрой оставшиеся вопросы в более точные без parent/lineage связи.
+
+Scope ownership check использует только три исхода: `owned_behavior`, `dependency_only`, `separate_scope`. `dependency_only` оставляет активный scope на месте; `separate_scope` останавливает интервью до `scope-select`, а `scope-select` поддерживает `continue_current`, `switch` и `discard`. После `switch` прежний scope становится `deferred`, новый опросник перестраивается, а отложенный scope не показывается пользователю.
+
+Рантайм проверяет только ссылочную целостность и полноту записи. Одновременно открытым остаётся один вопрос. Повторный вопрос разрешён только как одно уточнение. Третий вариант того же решения отклоняется. При `separate_scope` интервью останавливается до `scope-select`.
+
+`intake-status` возвращает control state и active-only projection. Пользователь видит только очередной продуктовый вопрос, короткое предупреждение о границе или ссылку на `prd.md`; служебные статусы, скрытые списки и ключи состояния наружу не выводятся. Состояние интервью читай оттуда, а не из памяти чата. Чат разрешён только чтобы восстановить первый ответ после bootstrap-сбоя; перед продолжением этот ответ сохраняется в state.
 
 ## Аннулирование
 
@@ -53,7 +101,9 @@ PRD Flow работает с одним пользователем, одним P
 
 Изменение канонического снимка снимает `approved`, возвращает PRD в `review`, аннулирует проверки и разрешение публикации. Проверки не запускаются автоматически.
 
-Решение по риску без правки PRD аннулирует только Chief Architect. Если решение меняет продуктовый смысл, основной Senior iGaming Product Manager сначала переносит его в новую редакцию.
+Решение по продуктовой правке идёт через `intake-answer`: старый `AnswerRecord` получает `superseded`, новый становится `active`, dry-run basis и downstream gates аннулируются, а старый PRD больше не показывается как active. Новая продуктовая редакция появляется только после свежего passed `prd-dry-run`. Редакционная правка остаётся на `save-prd`.
+
+Downstream-команды проходят через единый active PRD gate: state должен быть schema v4, intake - завершён, dry run - passed и актуален для active scope, active answers, boundary version и PRD hash. Schema v3, отсутствующий state, повреждённый state и stale dry-run basis безопасно отклоняются.
 
 ## Публикация
 
@@ -66,3 +116,4 @@ PRD Flow работает с одним пользователем, одним P
 - Не запускать ручное управление через исходники, `--help`, `rg --files` или произвольный Python во время живого продуктового сеанса.
 - Не показывать пользователю внутренние команды, модели, MCP или служебные стадии.
 - Не позволять sub-agent принимать продуктовые решения, писать PRD или менять состояние.
+- Не продолжать интервью, PRD creation, проверки или публикацию без сохранённой schema v4 session и актуального passed dry run.

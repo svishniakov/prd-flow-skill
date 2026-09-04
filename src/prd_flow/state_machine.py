@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
+from typing import Literal
 
 from prd_flow.canonical_sources import CanonicalReadiness
 from prd_flow.contracts import (
+    AnswerRecord,
     ChangeClassification,
     ChangeKind,
     CheckRecord,
@@ -11,10 +14,13 @@ from prd_flow.contracts import (
     ChiefArchitectBasis,
     DevilsAdvocateCycle,
     DocumentBasis,
+    DryRunGenerationPacket,
+    DryRunResult,
     InitialTurn,
+    InputContextSnapshot,
     IntakeAnswerRecord,
-    IntakePlanItem,
     IntakeQuestionRecord,
+    IntakeStatus,
     MetricState,
     NextAction,
     OpenQuestion,
@@ -22,7 +28,9 @@ from prd_flow.contracts import (
     ProcessStage,
     ProductBoundaryRegister,
     ProductReviewBasis,
+    ProductScope,
     PublicationApproval,
+    QuestionnaireItem,
     ReviewFinding,
     ReviewKind,
     RevisionContext,
@@ -30,6 +38,7 @@ from prd_flow.contracts import (
     RoleName,
     RoleResult,
     RoleVerdict,
+    ScopeBoundaryDecision,
     SessionState,
     TimelineEvent,
     UserFullReadConfirmation,
@@ -206,22 +215,6 @@ def _validate_revision_provenance(
         return
 
 
-def is_intake_complete(state: SessionState) -> bool:
-    if state.current_question_id is not None or state.current_decision_key is not None:
-        return False
-    if not state.intake_plan:
-        return False
-    closed = set(state.used_decision_keys)
-    return all(item.decision_key in closed for item in state.intake_plan)
-
-
-def require_completed_intake(state: SessionState) -> None:
-    if not is_intake_complete(state):
-        raise StateTransitionError(
-            "completed intake is required before writing or initializing the PRD"
-        )
-
-
 def create_session_state(
     *,
     session_id: str,
@@ -229,14 +222,15 @@ def create_session_state(
     document_ref: str,
     initial_request: str,
     source_versions: dict,
-    intake_plan: list[IntakePlanItem] | list[dict],
     initial_turn: InitialTurn | dict | None = None,
     language: str = "ru",
     now: datetime | None = None,
 ) -> SessionState:
-    plan = [IntakePlanItem.model_validate(item) for item in intake_plan]
-    if not plan:
-        raise StateTransitionError("session creation requires a non-empty intake plan")
+    scope = ProductScope(
+        scope_id="scope-1",
+        boundary_summary=initial_request,
+        status="active",
+    )
     state = SessionState(
         session_id=session_id,
         prd_id=prd_id,
@@ -245,7 +239,9 @@ def create_session_state(
         stage=ProcessStage.INTAKE,
         next_action=NextAction.ASK_USER,
         source_versions=source_versions,
-        intake_plan=plan,
+        input_context_snapshot=InputContextSnapshot(original_request=initial_request),
+        active_scope_id=scope.scope_id,
+        product_scopes=[scope],
         boundary_register=ProductBoundaryRegister(original_request=initial_request),
         updated_at=now or datetime.now(UTC),
     )
@@ -280,13 +276,26 @@ def save_prd_revision(
         if revision_context is not None
         else None
     )
+    prd_hash = hash_prd_text(prd_text)
+    if (
+        state.document_revision > 0
+        and revision_context_model is not None
+        and revision_context_model.origin == "initial"
+        and state.document_hash == prd_hash
+        and state.prd_hash == prd_hash
+    ):
+        return state
     first_revision = state.document_revision == 0
     if first_revision:
-        require_completed_intake(state)
         if revision_context_model is None or revision_context_model.origin != "initial":
             raise StateTransitionError(
                 "initial PRD revision requires an initial revision context"
             )
+        dry_run_result = state.dry_run_result
+        if dry_run_result is None or dry_run_result.status != "passed":
+            raise StateTransitionError("passed dry run is required before the first PRD revision")
+        if dry_run_result.candidate_hash != prd_hash:
+            raise StateTransitionError("dry run candidate hash does not match the PRD text")
     elif revision_context_model is None and change is not None:
         revision_context_model = RevisionContext(
             origin="user",
@@ -316,8 +325,8 @@ def save_prd_revision(
     updates: dict[str, object] = {
         "document_revision": state.document_revision + 1,
         "prd_revision": state.prd_revision + 1,
-        "document_hash": hash_prd_text(prd_text),
-        "prd_hash": hash_prd_text(prd_text),
+        "document_hash": prd_hash,
+        "prd_hash": prd_hash,
         "prd_status": PrdStatus.REVIEW,
         "publication_approval": None,
         "revision_context": revision_context_model,
@@ -734,6 +743,13 @@ def determine_next_action(state: SessionState) -> NextAction:
     if state.stage is ProcessStage.AWAITING_USER:
         return NextAction.ASK_USER
     if state.document_revision == 0:
+        if state.intake_status in {
+            IntakeStatus.BLOCKED,
+            IntakeStatus.AWAITING_SCOPE_CHOICE,
+        }:
+            return NextAction.WAIT_USER
+        if state.intake_status in {IntakeStatus.DRY_RUN, IntakeStatus.COMPLETE}:
+            return NextAction.RUN_PRD_DRY_RUN
         return NextAction.ASK_USER
     document_basis = current_document_basis(state)
     product_basis = current_product_review_basis(state)
@@ -927,35 +943,353 @@ def _fresh_devils_advocate_cycle(boundary_version: int) -> DevilsAdvocateCycle:
     return DevilsAdvocateCycle(boundary_version=boundary_version)
 
 
-def intake_plan_item(state: SessionState, decision_key: str) -> IntakePlanItem | None:
+def _active_scope(state: SessionState) -> ProductScope:
+    scope = next((item for item in state.product_scopes if item.status == "active"), None)
+    if scope is None:
+        raise StateTransitionError("an active scope is required")
+    return scope
+
+
+def require_active_prd(state: SessionState) -> None:
+    dry_run_result = state.dry_run_result
+    if dry_run_result is None or dry_run_result.status != "passed":
+        raise StateTransitionError("current active PRD basis is required")
+    if state.intake_status is not IntakeStatus.COMPLETE:
+        raise StateTransitionError("current active PRD basis is required")
+    if state.document_revision < 1 or state.document_hash is None or state.prd_hash is None:
+        raise StateTransitionError("current active PRD basis is required")
+    if (
+        state.document_hash != dry_run_result.candidate_hash
+        or state.prd_hash != dry_run_result.candidate_hash
+    ):
+        raise StateTransitionError("current active PRD basis is stale")
+    expected_packet = build_dry_run_generation_packet(
+        state,
+        candidate_hash=dry_run_result.candidate_hash,
+    )
+    if expected_packet.gaps:
+        raise StateTransitionError("current active PRD basis is stale")
+    if dry_run_result.scope_id != expected_packet.scope_id:
+        raise StateTransitionError("current active PRD basis is stale")
+    if dry_run_result.boundary_version != expected_packet.boundary_version:
+        raise StateTransitionError("current active PRD basis is stale")
+    if dry_run_result.active_answer_ids != expected_packet.active_answer_ids:
+        raise StateTransitionError("current active PRD basis is stale")
+    if dry_run_result.context_hash != expected_packet.context_hash:
+        raise StateTransitionError("current active PRD basis is stale")
+    if dry_run_result.projection_hash != expected_packet.projection_hash:
+        raise StateTransitionError("current active PRD basis is stale")
+    if state.prd_status not in {PrdStatus.REVIEW, PrdStatus.APPROVED}:
+        raise StateTransitionError("current active PRD basis is required")
+
+
+def _active_scope_id(state: SessionState) -> str:
+    return _active_scope(state).scope_id
+
+
+def _active_questionnaire_items(state: SessionState) -> list[QuestionnaireItem]:
+    scope_id = _active_scope_id(state)
+    return [
+        item
+        for item in state.questionnaire_items
+        if item.scope_id == scope_id and item.status in {"answered", "not_applicable"}
+    ]
+
+
+def _active_answer_records(state: SessionState) -> list[AnswerRecord]:
+    scope_id = _active_scope_id(state)
+    return [
+        item
+        for item in state.answer_records
+        if item.scope_id == scope_id and item.status == "active"
+    ]
+
+
+def _active_scope_boundary_decisions(state: SessionState) -> list[ScopeBoundaryDecision]:
+    scope_id = _active_scope_id(state)
+    return [item for item in state.scope_boundary_decisions if item.scope_id == scope_id]
+
+
+def active_product_context(state: SessionState) -> dict[str, object]:
+    active_scope = _active_scope(state)
+    return {
+        "scope": active_scope.model_dump(mode="json"),
+        "input_context_snapshot": state.input_context_snapshot.model_dump(mode="json"),
+        "boundary_version": state.boundary_register.version,
+        "questionnaire_items": [
+            item.model_dump(mode="json") for item in _active_questionnaire_items(state)
+        ],
+        "answer_records": [item.model_dump(mode="json") for item in _active_answer_records(state)],
+        "scope_boundary_decisions": [
+            item.model_dump(mode="json") for item in _active_scope_boundary_decisions(state)
+        ],
+    }
+
+
+def build_dry_run_generation_packet(
+    state: SessionState,
+    *,
+    candidate_hash: str,
+) -> DryRunGenerationPacket:
+    active_projection = active_product_context(state)
+    context_hash = hash_prd_text(
+        json.dumps(
+            {
+                "input_context_snapshot": state.input_context_snapshot.model_dump(mode="json"),
+                "active_scope_id": state.active_scope_id,
+                "boundary_version": state.boundary_register.version,
+                "active_projection": active_projection,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    )
+    projection_hash = hash_prd_text(
+        json.dumps(active_projection, ensure_ascii=False, sort_keys=True)
+    )
+    return DryRunGenerationPacket(
+        scope_id=_active_scope_id(state),
+        boundary_version=state.boundary_register.version,
+        context_hash=context_hash,
+        projection_hash=projection_hash,
+        candidate_hash=candidate_hash,
+        active_answer_ids=sorted(item.answer_id for item in _active_answer_records(state)),
+        gaps=[
+            item.question_text or item.decision_key
+            for item in state.questionnaire_items
+            if item.scope_id == _active_scope_id(state) and item.status == "open"
+        ],
+    )
+
+
+def record_dry_run(state: SessionState, packet: DryRunGenerationPacket) -> SessionState:
+    expected_packet = build_dry_run_generation_packet(
+        state,
+        candidate_hash=packet.candidate_hash,
+    )
+    if packet.scope_id != expected_packet.scope_id:
+        raise StateTransitionError("dry run scope must match the active scope")
+    if packet.boundary_version != expected_packet.boundary_version:
+        raise StateTransitionError("dry run boundary version is stale")
+    if packet.context_hash != expected_packet.context_hash:
+        raise StateTransitionError("dry run context hash is stale")
+    if packet.projection_hash != expected_packet.projection_hash:
+        raise StateTransitionError("dry run projection hash is stale")
+    if packet.active_answer_ids != expected_packet.active_answer_ids:
+        raise StateTransitionError("dry run active answers are stale")
+    if packet.gaps != expected_packet.gaps:
+        raise StateTransitionError("dry run gaps are stale")
+    status = "failed" if packet.gaps else "passed"
+    dry_run_result = DryRunResult(
+        scope_id=packet.scope_id,
+        boundary_version=state.boundary_register.version,
+        active_answer_ids=list(packet.active_answer_ids),
+        context_hash=packet.context_hash,
+        projection_hash=packet.projection_hash,
+        candidate_hash=packet.candidate_hash,
+        status=status,
+        gaps=list(packet.gaps),
+    )
+    return _touch(
+        state,
+        dry_run_result=dry_run_result,
+        intake_status=IntakeStatus.COMPLETE if status == "passed" else IntakeStatus.IN_PROGRESS,
+        next_action=NextAction.RUN_TEMPLATE_CHECK if status == "passed" else NextAction.ASK_USER,
+    )
+
+
+def _pending_scope_choice(state: SessionState) -> bool:
+    return any(
+        decision.decision == "separate_scope" and decision.action is None
+        for decision in state.scope_boundary_decisions
+    )
+
+
+def _derive_intake_status(state: SessionState) -> IntakeStatus:
+    if state.blocked_reason is not None:
+        return IntakeStatus.BLOCKED
+    if _pending_scope_choice(state):
+        return IntakeStatus.AWAITING_SCOPE_CHOICE
+    if state.current_question_id is not None or state.current_decision_key is not None:
+        return IntakeStatus.IN_PROGRESS
+    if state.dry_run_result is not None:
+        return (
+            IntakeStatus.COMPLETE
+            if state.dry_run_result.status == "passed"
+            else IntakeStatus.DRY_RUN
+        )
+    if all(item.status == "answered" for item in state.intake_questions):
+        return IntakeStatus.DRY_RUN
+    return IntakeStatus.IN_PROGRESS
+
+
+def _invalidate_active_prd_basis(state: SessionState) -> SessionState:
+    return _stale_checks(
+        state,
+        keys={
+            TEMPLATE_CHECK_KEY,
+            LANGUAGE_CHECK_KEY,
+            PRODUCT_CHECK_KEY,
+            SEQUENTIAL_CHECK_KEY,
+            USER_FULL_READ_KEY,
+            ARCHITECTURE_CHECK_KEY,
+        },
+        dry_run_result=None,
+        publication_approval=None,
+        prd_status=PrdStatus.REVIEW if state.document_revision else state.prd_status,
+        intake_status=IntakeStatus.IN_PROGRESS,
+        next_action=NextAction.ASK_USER,
+    )
+
+
+def commit_intake_turn(
+    state: SessionState,
+    *,
+    question: IntakeQuestionRecord,
+    answer: IntakeAnswerRecord,
+    boundary_updates: dict[str, object] | None = None,
+) -> SessionState:
+    return register_intake_answer(
+        register_intake_question(state, question),
+        answer,
+        boundary_updates=boundary_updates,
+    )
+
+
+def replace_active_scope_questionnaire_items(
+    state: SessionState, questionnaire_items: list[QuestionnaireItem]
+) -> SessionState:
+    active_scope_id = _active_scope_id(state)
+    if any(item.scope_id != active_scope_id for item in questionnaire_items):
+        raise StateTransitionError("questionnaire snapshot must belong to the active scope")
+    replaced_items = [
+        item for item in state.questionnaire_items if item.scope_id != active_scope_id
+    ]
+    replaced_items.extend(questionnaire_items)
+    return _touch(state, questionnaire_items=replaced_items)
+
+
+def select_scope(
+    state: SessionState,
+    *,
+    action: Literal["continue_current", "switch", "discard"],
+    scope_id: str | None = None,
+    questionnaire_items: list[QuestionnaireItem] | None = None,
+) -> SessionState:
+    if not _pending_scope_choice(state):
+        raise StateTransitionError("scope choice is not pending")
+    active_scope = _active_scope(state)
+    proposed_scopes = [scope for scope in state.product_scopes if scope.status == "deferred"]
+    chosen_scope_id = scope_id or (proposed_scopes[-1].scope_id if proposed_scopes else None)
+    if action == "switch" and chosen_scope_id is None:
+        raise StateTransitionError("scope switch requires a target scope")
+    if action == "switch":
+        if chosen_scope_id == active_scope.scope_id:
+            raise StateTransitionError("scope switch requires a different scope")
+        if not any(scope.scope_id == chosen_scope_id for scope in proposed_scopes):
+            raise StateTransitionError("target scope is not available")
+    if action == "discard" and chosen_scope_id is None:
+        chosen_scope_id = proposed_scopes[-1].scope_id if proposed_scopes else active_scope.scope_id
+
+    product_scopes: list[ProductScope] = []
+    for scope in state.product_scopes:
+        if action == "switch" and scope.scope_id == chosen_scope_id:
+            product_scopes.append(scope.model_copy(update={"status": "active"}, deep=True))
+        elif scope.scope_id == active_scope.scope_id:
+            status = "deferred" if action == "switch" else "active"
+            product_scopes.append(scope.model_copy(update={"status": status}, deep=True))
+        elif scope.scope_id == chosen_scope_id and action == "discard":
+            product_scopes.append(scope.model_copy(update={"status": "discarded"}, deep=True))
+        else:
+            product_scopes.append(scope)
+
+    updated_decisions: list[ScopeBoundaryDecision] = []
+    for decision in state.scope_boundary_decisions:
+        if decision.decision != "separate_scope" or decision.action is not None:
+            updated_decisions.append(decision)
+            continue
+        updated_decisions.append(decision.model_copy(update={"action": action}, deep=True))
+    next_state = state.model_copy(
+        update={
+            "product_scopes": product_scopes,
+            "scope_boundary_decisions": updated_decisions,
+            "active_scope_id": chosen_scope_id if action == "switch" else active_scope.scope_id,
+        },
+        deep=True,
+    )
+    if questionnaire_items is not None and action == "switch":
+        expected_scope_id = chosen_scope_id
+        if any(item.scope_id != expected_scope_id for item in questionnaire_items):
+            raise StateTransitionError("switched questionnaire must belong to the selected scope")
+        questionnaire_items_by_scope = [
+            item for item in next_state.questionnaire_items if item.scope_id != expected_scope_id
+        ]
+        questionnaire_items_by_scope.extend(questionnaire_items)
+        next_state = next_state.model_copy(
+            update={"questionnaire_items": questionnaire_items_by_scope},
+            deep=True,
+        )
+    return _touch(
+        next_state,
+        intake_status=_derive_intake_status(next_state),
+    )
+
+
+def _questionnaire_item(state: SessionState, decision_key: str) -> QuestionnaireItem | None:
     return next(
-        (item for item in state.intake_plan if item.decision_key == decision_key),
+        (item for item in state.questionnaire_items if item.decision_key == decision_key),
         None,
     )
 
 
-def open_intake_plan_items(state: SessionState) -> list[IntakePlanItem]:
-    closed = set(state.used_decision_keys)
-    return [item for item in state.intake_plan if item.decision_key not in closed]
-
-
 def register_intake_question(state: SessionState, question: IntakeQuestionRecord) -> SessionState:
+    if _pending_scope_choice(state):
+        raise StateTransitionError("scope choice is pending")
+    if state.dry_run_result is not None and state.dry_run_result.status == "passed":
+        raise StateTransitionError("intake is complete")
     if state.current_question_id is not None or any(
         item.status == "pending" for item in state.intake_questions
     ):
         raise StateTransitionError("an intake question is already pending")
-    planned = intake_plan_item(state, question.decision_key)
-    if planned is None:
-        raise StateTransitionError("intake question does not reference an intake plan item")
-    if question.topic != planned.topic:
-        raise StateTransitionError("intake question topic does not match its intake plan item")
-    if question.decision_key in state.used_decision_keys:
-        raise StateTransitionError("decision key is already closed")
     if any(
         item.decision_key == question.decision_key and item.status == "pending"
         for item in state.intake_questions
     ):
         raise StateTransitionError("decision key is already pending")
+    active_scope = _active_scope(state)
+    questionnaire_item = _questionnaire_item(state, question.decision_key)
+    questionnaire_items = list(state.questionnaire_items)
+    if questionnaire_item is None:
+        questionnaire_items.append(
+            QuestionnaireItem(
+                question_id=question.question_id,
+                decision_key=question.decision_key,
+                scope_id=active_scope.scope_id,
+                intent=question.decision,
+                status="open",
+                ask_count=1,
+                question_text=question.question_text,
+            )
+        )
+    else:
+        if questionnaire_item.scope_id != active_scope.scope_id:
+            raise StateTransitionError("question belongs to a different scope")
+        if questionnaire_item.ask_count >= 2:
+            raise StateTransitionError("question ask_count exceeded the limit")
+        questionnaire_items = [
+            item
+            if item.decision_key != question.decision_key
+            else item.model_copy(
+                update={
+                    "status": "open",
+                    "ask_count": item.ask_count + 1,
+                    "question_text": question.question_text,
+                    "question_id": question.question_id,
+                },
+                deep=True,
+            )
+            for item in questionnaire_items
+        ]
     question = question.model_copy(
         update={
             "asked_at": question.asked_at or datetime.now(UTC),
@@ -970,6 +1304,18 @@ def register_intake_question(state: SessionState, question: IntakeQuestionRecord
         current_question_id=question.question_id,
         current_decision_key=question.decision_key,
         intake_questions=questions,
+        questionnaire_items=questionnaire_items,
+        intake_status=_derive_intake_status(
+            state.model_copy(
+                update={
+                    "intake_questions": questions,
+                    "questionnaire_items": questionnaire_items,
+                    "current_question_id": question.question_id,
+                    "current_decision_key": question.decision_key,
+                },
+                deep=True,
+            )
+        ),
     )
 
 
@@ -996,12 +1342,16 @@ def register_intake_answer(
         raise StateTransitionError(
             "changed boundary fields must match the provided boundary updates"
         )
-    if answer.decision_key in state.used_decision_keys and not answer.supersedes_answer_id:
-        raise StateTransitionError("decision key is already closed")
     if answer.supersedes_answer_id and not any(
         item.answer_id == answer.supersedes_answer_id for item in state.intake_answers
     ):
         raise StateTransitionError("superseded answer does not exist")
+    active_scope = _active_scope(state)
+    questionnaire_item = _questionnaire_item(state, answer.decision_key)
+    if questionnaire_item is None:
+        raise StateTransitionError("answer does not reference an active questionnaire item")
+    if questionnaire_item.scope_id != active_scope.scope_id:
+        raise StateTransitionError("answer belongs to a different scope")
     answer = answer.model_copy(
         update={
             "answered_at": answer.answered_at or datetime.now(UTC),
@@ -1019,6 +1369,44 @@ def register_intake_answer(
     else:
         updated_answers = list(state.intake_answers)
     updated_answers.append(answer)
+    updated_questionnaire_items: list[QuestionnaireItem] = []
+    for item in state.questionnaire_items:
+        if item.decision_key != answer.decision_key:
+            updated_questionnaire_items.append(item)
+            continue
+        updated_questionnaire_items.append(
+            item.model_copy(
+                update={
+                    "status": "answered",
+                    "answer_id": answer.answer_id,
+                    "question_text": question.question_text,
+                },
+                deep=True,
+            )
+        )
+    updated_scope_boundary_decisions = list(state.scope_boundary_decisions)
+    updated_product_scopes = list(state.product_scopes)
+    if answer.scope_boundary_decision is not None:
+        scope_decision = answer.scope_boundary_decision
+        if scope_decision.decision == "separate_scope":
+            if scope_decision.scope_id == active_scope.scope_id:
+                raise StateTransitionError("separate scope requires a new scope id")
+            if not any(
+                scope.scope_id == scope_decision.scope_id for scope in updated_product_scopes
+            ):
+                updated_product_scopes.append(
+                    ProductScope(
+                        scope_id=scope_decision.scope_id,
+                        boundary_summary=answer.answer_text,
+                        status="deferred",
+                    )
+                )
+        else:
+            scope_decision = scope_decision.model_copy(
+                update={"scope_id": active_scope.scope_id},
+                deep=True,
+            )
+        updated_scope_boundary_decisions.append(scope_decision)
     for item in state.intake_questions:
         if item.question_id != question.question_id:
             continue
@@ -1058,22 +1446,46 @@ def register_intake_answer(
         question.question_id,
     ]
     boundary_payload["answered_question_ids"] = list(dict.fromkeys(answered_question_ids))
-    used_decision_keys = [
-        *boundary_register.used_decision_keys,
-        answer.decision_key,
-    ]
-    boundary_payload["used_decision_keys"] = list(dict.fromkeys(used_decision_keys))
     boundary_register = ProductBoundaryRegister.model_validate(boundary_payload)
-    return _touch(
+    answer_records: list[AnswerRecord] = []
+    for item in state.answer_records:
+        if item.answer_id != answer.supersedes_answer_id:
+            answer_records.append(item)
+            continue
+        answer_records.append(item.model_copy(update={"status": "superseded"}, deep=True))
+    answer_records.append(
+        AnswerRecord(
+            answer_id=answer.answer_id,
+            decision_key=answer.decision_key,
+            scope_id=active_scope.scope_id,
+            answer_text=answer.answer_text,
+            status="active",
+            source_turn_id=question.question_id,
+            question_id=question.question_id,
+        )
+    )
+    next_state = _touch(
         state,
         boundary_register=boundary_register,
         intake_answers=updated_answers,
         intake_questions=updated_questions,
-        used_decision_keys=list(dict.fromkeys([*state.used_decision_keys, answer.decision_key])),
+        questionnaire_items=updated_questionnaire_items,
+        answer_records=answer_records,
+        product_scopes=updated_product_scopes,
+        scope_boundary_decisions=updated_scope_boundary_decisions,
         current_question_id=None,
         current_decision_key=None,
         intake_topic=None,
     )
+    final_intake_status = _derive_intake_status(next_state)
+    if state.dry_run_result is not None:
+        next_state = _invalidate_active_prd_basis(next_state)
+        final_intake_status = (
+            IntakeStatus.AWAITING_SCOPE_CHOICE
+            if _pending_scope_choice(next_state)
+            else IntakeStatus.IN_PROGRESS
+        )
+    return _touch(next_state, intake_status=final_intake_status)
 
 
 def _apply_intake_turn(
@@ -1093,7 +1505,6 @@ def _apply_intake_turn(
     return _touch(
         next_state,
         stage=ProcessStage.INTAKE,
-        next_action=NextAction.ASK_USER,
     )
 
 
@@ -1139,7 +1550,7 @@ def _stale_checks(state: SessionState, *, keys: set[str], **updates) -> SessionS
             updated_at=datetime.now(UTC),
         )
     role_results = dict(state.current_role_results)
-    for key in keys & {LANGUAGE_CHECK_KEY, ARCHITECTURE_CHECK_KEY}:
+    for key in keys & {LANGUAGE_CHECK_KEY, PRODUCT_CHECK_KEY, ARCHITECTURE_CHECK_KEY}:
         role_results.pop(key, None)
     if USER_FULL_READ_KEY in keys:
         updates["user_full_read"] = None
@@ -1183,7 +1594,9 @@ def _timeline_event(
 
 def _touch(state: SessionState, **updates) -> SessionState:
     explicit_next_action = updates.pop("next_action", None)
-    next_state = state.model_copy(update={"updated_at": datetime.now(UTC), **updates}, deep=True)
+    next_state = SessionState.model_validate(
+        state.model_dump(mode="python") | {"updated_at": datetime.now(UTC), **updates}
+    )
     if explicit_next_action is not None:
         return next_state.model_copy(update={"next_action": explicit_next_action}, deep=True)
     computed = determine_next_action(next_state)

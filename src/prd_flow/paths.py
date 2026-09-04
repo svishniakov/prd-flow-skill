@@ -65,6 +65,7 @@ def prepared_runtime_command(skill_root: Path, internal_command: str) -> list[st
         str(skill_root),
         "--no-sync",
         "--no-python-downloads",
+        "--quiet",
         "python",
         "-m",
         "prd_flow",

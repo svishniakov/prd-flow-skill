@@ -41,6 +41,7 @@ from prd_flow.state_machine import (
     add_open_question,
     apply_canonical_source_change,
     approve_with_chief_architect,
+    build_dry_run_generation_packet,
     confirm_publication,
     confirm_user_full_read,
     create_session_state,
@@ -51,6 +52,7 @@ from prd_flow.state_machine import (
     is_ready_for_approval,
     is_ready_for_user_full_read,
     record_canonical_sources_check,
+    record_dry_run,
     record_risk_decision,
     record_role_result,
     record_sequential_result,
@@ -218,8 +220,31 @@ def _completed_intake_state() -> object:
     return state
 
 
-def _written_state(metric_state: str = "confirmed"):
+def _first_prd_ready_state(
+    candidate_text: str | None = None,
+    metric_state: str = "confirmed",
+):
     state = _completed_intake_state()
+    resolved_candidate_text = candidate_text or _prd_text()
+    packet = build_dry_run_generation_packet(
+        state,
+        candidate_hash=hash_prd_text(resolved_candidate_text),
+    )
+    state = record_dry_run(state, packet)
+    return state
+
+
+def _written_state(metric_state: str = "confirmed"):
+    return _active_prd_state(metric_state)
+
+
+def _active_prd_state(metric_state: str = "confirmed"):
+    state = _completed_intake_state()
+    packet = build_dry_run_generation_packet(
+        state,
+        candidate_hash=hash_prd_text(_prd_text()),
+    )
+    state = record_dry_run(state, packet)
     state = save_prd_revision(
         state,
         prd_text=_prd_text(),
@@ -311,7 +336,16 @@ def _completed_intake_state_with_boundary_answer() -> object:
 
 
 def _written_state_with_boundary_answer(metric_state: str = "confirmed"):
+    return _active_prd_state_with_boundary_answer(metric_state)
+
+
+def _active_prd_state_with_boundary_answer(metric_state: str = "confirmed"):
     state = _completed_intake_state_with_boundary_answer()
+    packet = build_dry_run_generation_packet(
+        state,
+        candidate_hash=hash_prd_text(_prd_text()),
+    )
+    state = record_dry_run(state, packet)
     state = save_prd_revision(
         state,
         prd_text=_prd_text(),
@@ -485,7 +519,7 @@ def _fresh_replacement_answer() -> IntakeAnswerRecord:
     [
         (
             "initial",
-            _completed_intake_state,
+            lambda: _first_prd_ready_state(_prd_text() + "\nInitial draft.\n"),
             RevisionContext(origin="initial"),
             None,
             "\nInitial draft.\n",
@@ -1364,7 +1398,6 @@ def test_intake_replacement_keeps_topic_closed_and_updates_links() -> None:
     assert state.intake_questions[0].status == "answered"
     assert state.intake_questions[0].answer_id == "a-2"
     assert state.boundary_register.answer_links["audience"] == ["a-2"]
-    assert state.boundary_register.used_decision_keys.count("decision-1") == 1
 
 
 def test_intake_question_rejects_second_pending_and_completed_intake() -> None:
@@ -1384,7 +1417,7 @@ def test_intake_question_rejects_second_pending_and_completed_intake() -> None:
     with pytest.raises(StateTransitionError):
         register_intake_question(state, _intake_question("primary_scenario", 3))
     with pytest.raises(StateTransitionError):
-        register_intake_question(_completed_intake_state(), _intake_question("scope", 9))
+        register_intake_question(_active_prd_state(), _intake_question("scope", 9))
 
 
 def test_ai_slops_and_devils_advocate_limits_on_same_basis() -> None:

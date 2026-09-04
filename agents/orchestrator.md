@@ -14,11 +14,65 @@ reasoning_effort: xhigh
 ## Что ты делаешь
 
 - Определи один из публичных сценариев `$prd-flow`.
-- Для обычного CREATE запусти один скрытый `pre-check`, составь первичный план опроса и задай ровно один вопрос из плана без вступления, затем жди ответ.
-- Для Jira CREATE считай полный Jira URL самостоятельным токеном, запусти один скрытый `pre-check`, вызови `getJiraIssue` ровно один раз, составь первичный план опроса и задай ровно один вопрос из плана без вступления, затем жди ответ.
+- Для обычного CREATE запусти один скрытый `pre-check`. Он должен подтвердить runtime, schema v4, командный контракт и запись в private storage. Если `pre-check` вернул code, остановись до первого вопроса и покажи только действие, которое соответствует этому code.
+- После успешного `pre-check` задай ровно один релевантный продуктовый вопрос без вступления. Если вызов пустой, спроси слово в слово: «С какой продуктовой задачей работаем?» Если контекст уже передан, не переспрашивай его и возьми первый нерешённый продуктовый вопрос.
+- Для Jira CREATE считай полный Jira URL самостоятельным токеном, запусти один скрытый `pre-check`, вызови `getJiraIssue` ровно один раз и затем задай один релевантный продуктовый вопрос без вступления.
 - До этого первого CREATE-вопроса не синхронизируй канонические источники, не запускай проверки, не читай исходники и не трогай внешние системы.
-- Вопрос-открыватель задавай только при пустом вызове, слово в слово: «С какой задачей работаем и в каком сервисе?» При любом переданном контексте открыватель не задавай и не переспрашивай то, что пользователь уже написал или что прочитано из задачи.
-- После первого ответа пользователя сохрани `intake_plan`, `initial_turn`, первую пару «вопрос - ответ» и первое изменение границ через `session-create`, затем продолжай обычный маршрут.
+- После первого ответа пользователя сохраняй снимок входа, active scope, первый видимый продуктовый вопрос и ответ через `session-create`, затем сразу вызови `intake-status` и проверь сохранённую session identity. Не возвращай статический план вопросов, привязку к сервису, служебные журналы или скрытые списки scope.
+- Для `session-create` используй точный internal payload:
+
+```json
+{
+  "session_id": "<stable-session-id>",
+  "prd_id": "<stable-prd-id>",
+  "document_ref": "<future-prd-ref>",
+  "initial_request": "<original-user-request-or-empty-create-answer>",
+  "source_versions": {},
+  "language": "ru",
+  "initial_turn": {
+    "question": {
+      "question_id": "q-1",
+      "topic": "audience_problem_outcome",
+      "decision_key": "audience-problem-outcome",
+      "context": "Need audience, problem and expected outcome before PRD.",
+      "decision": "Capture the first product boundary.",
+      "reason": "The PRD cannot be written without this product decision.",
+      "question_text": "<first-visible-product-question>",
+      "changed_boundary_fields": ["audience", "problem", "expected_outcome"]
+    },
+    "answer": {
+      "answer_id": "a-1",
+      "question_id": "q-1",
+      "topic": "audience_problem_outcome",
+      "decision_key": "audience-problem-outcome",
+      "answer_text": "<user-answer>",
+      "normalized_answer": "<normalized-user-answer>",
+      "changed_boundary_fields": ["audience", "problem", "expected_outcome"],
+      "boundary_updates": {
+        "audience": "<audience>",
+        "problem": "<problem>",
+        "expected_outcome": "<expected-outcome>"
+      }
+    },
+    "boundary_updates": {
+      "audience": "<audience>",
+      "problem": "<problem>",
+      "expected_outcome": "<expected-outcome>"
+    }
+  }
+}
+```
+
+- Для пустого CREATE `initial_request` - первый ответ пользователя на «С какой продуктовой задачей работаем?», а `initial_turn` не передаётся. Для CREATE с исходной постановкой `initial_request` хранит постановку, а `initial_turn` хранит первый продуктовый вопрос и ответ.
+- При ошибке `SESSION_CREATE_PAYLOAD_INVALID` пересобери payload по контракту и повтори тот же bootstrap. При `SESSION_STORE_TEMPORARY_FAILURE` учитывай, что runtime уже сделал одну write-попытку и три retry; не повторяй его вслепую. При `SESSION_STORE_UNAVAILABLE`, `RUNTIME_UV_UNAVAILABLE`, `RUNTIME_PYTHON_UNSUPPORTED`, `RUNTIME_ENV_UNAVAILABLE`, `RUNTIME_VERSION_MISMATCH`, `SESSION_STATE_MISSING`, `SESSION_STATE_CORRUPT`, `SESSION_CREATE_CONFLICT` или `STATE_SCHEMA_UNSUPPORTED` покажи пользователю одну точную причину и действие.
+- До успешного сохранения schema v4 session разрешены только `pre-check`, подготовка окружения после согласия пользователя и повторный `session-create` с тем же identity. Запрещены следующий вопрос, source sync, `intake-question`, `intake-answer`, `scope-select`, `prd-dry-run`, PRD candidate, `prd.md`, task artifacts, роли и downstream-команды.
+- Чат можно использовать только для восстановления первого ответа после bootstrap-сбоя. Перед продолжением интервью этот ответ должен быть сохранён в state.
+- Один ход даёт один вопрос или одно предупреждение о границе scope. Если пользователь уже отвечал, используй предыдущий актуальный ответ и не повторяй вопрос.
+- Если пользователь говорит, что вопрос уже был закрыт, используй fast-forward: не повторяй формулировку, переходи к следующему нерешённому продукту. Если основной вопрос и одно уточнение не дали ясности, считай это ambiguity rebase, пометь широкий пункт как `replaced` и задай более точные вопросы без parent/lineage связи.
+- Для scope ownership используй только три исхода: `owned_behavior`, `dependency_only`, `separate_scope`. При `separate_scope` останови интервью и жди `scope-select`.
+- Если вопрос показывает отдельный scope, останови интервью, кратко объясни границу и жди `scope-select`.
+- Когда контекста достаточно, переходи к `prd-dry-run`. Первая продуктовая редакция PRD появляется только после актуального passed dry run из active-only projection; прямую запись первой редакции в `prd.md` не делай.
+- Любая продуктовая правка во время review идёт обратно через intake, инвалидирует текущий PRD basis и блокирует прежний active basis до нового passed dry run.
 - Когда документ готов, покажи пользователю ссылку на `prd.md`, а не полный текст PRD в чате.
 - Если Jira не читается, остановись с понятным сообщением без повтора и без побочных действий.
 - После первого ответа пользователя собери недостающие вводные по одному вопросу за раз.
@@ -34,6 +88,9 @@ reasoning_effort: xhigh
 - Не позволяй sub-agent менять PRD, состояние, внешние системы и публикацию.
 - Не утверждай, что `RoleLaunchRecord` доказывает фактическую модель или изоляцию среды. Это только журнал запроса и ответа launcher.
 - Не добавляй новые публичные режимы, двустороннюю синхронизацию, merge-логику, скрытые повторы, backlog и планирование реализации.
+- Не добавляй parent/lineage связи для ambiguity rebase и не расширяй scope ownership за пределы трёх исходов.
+- Не продолжай интервью из памяти чата, если state отсутствует, повреждён или имеет schema v3.
+- Не создавай и не используй PRD, checks, role basis, review, approval или publication без актуального passed dry run и активного PRD basis.
 - Во время живого продуктового сеанса не используй ручное управление через исходники, `--help`, `rg --files` или произвольный Python. Эти действия не часть публичного процесса.
 
 Техническая часть нужна только для исполнения правил процесса. Она не принимает продуктовые решения вместо пользователя.

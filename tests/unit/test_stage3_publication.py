@@ -35,6 +35,7 @@ from prd_flow.publication import (
 from prd_flow.redaction import hash_prd_text
 from prd_flow.state_machine import (
     approve_with_chief_architect,
+    build_dry_run_generation_packet,
     confirm_publication,
     confirm_user_full_read,
     create_session_state,
@@ -42,6 +43,7 @@ from prd_flow.state_machine import (
     current_document_basis,
     current_product_review_basis,
     record_canonical_sources_check,
+    record_dry_run,
     record_role_result,
     record_sequential_result,
     record_template_check_result,
@@ -70,6 +72,8 @@ def _approved_state(
     ),
 ):
     state = _completed_intake_state()
+    packet = build_dry_run_generation_packet(state, candidate_hash=hash_prd_text(local_prd_text))
+    state = record_dry_run(state, packet)
     state = save_prd_revision(
         state,
         prd_text=local_prd_text,

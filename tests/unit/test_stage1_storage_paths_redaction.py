@@ -7,7 +7,14 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
-from prd_flow.contracts import ProcessStage, ProductBoundaryRegister, SessionState, TimelineEvent
+from prd_flow.contracts import (
+    InputContextSnapshot,
+    ProcessStage,
+    ProductBoundaryRegister,
+    ProductScope,
+    SessionState,
+    TimelineEvent,
+)
 from prd_flow.paths import PathSafetyError, ensure_outside_git_repo, prepared_runtime_command
 from prd_flow.redaction import canonicalize_prd_text, hash_prd_text, redact_payload
 from prd_flow.storage import CorruptedStateError, atomic_write_json, atomic_write_text, read_model
@@ -88,6 +95,11 @@ def test_atomic_json_roundtrip_and_timeline_forbids_full_chat(tmp_path) -> None:
         session_id="session-1",
         prd_id="prd-1",
         document_ref="doc-ref",
+        input_context_snapshot=InputContextSnapshot(original_request="Need PRD"),
+        active_scope_id="scope-1",
+        product_scopes=[
+            ProductScope(scope_id="scope-1", boundary_summary="Need PRD", status="active")
+        ],
         boundary_register=ProductBoundaryRegister(original_request="Need PRD"),
         updated_at=datetime.now(UTC),
     )
