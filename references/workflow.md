@@ -103,6 +103,12 @@ Scope ownership check использует только три исхода: `ow
 
 Решение по продуктовой правке идёт через `intake-answer`: старый `AnswerRecord` получает `superseded`, новый становится `active`, dry-run basis и downstream gates аннулируются, а старый PRD больше не показывается как active. Новая продуктовая редакция появляется только после свежего passed `prd-dry-run`. Редакционная правка остаётся на `save-prd`.
 
+Correction и backtrack используют тот же маршрут. Перед `intake-answer` Product Manager читает `intake-status` и берёт старый `answer_id` из active-only projection текущего scope. Исправить можно любой ранее активный ответ в этом scope, а не только последний по времени.
+
+Если по тому же `decision_key` уже открыт вопрос на исправление, recovery идёт через обычный supersede текущего active answer. Если новый ответ ломает более позднее решение, Product Manager создаёт отдельный вопрос для разрешения конфликта через текущий route. Уже отвеченный пункт не возвращается в `open`.
+
+Для пользователя маршрут остаётся коротким: один вопрос или одно действие за ход. Внутренний опросник, superseded answers, отложенные scope и служебный журнал наружу не показываются. Если correction/backtrack не проходит, CLI возвращает safe structured JSON без traceback и private paths.
+
 Downstream-команды проходят через единый active PRD gate: state должен быть schema v4, intake - завершён, dry run - passed и актуален для active scope, active answers, boundary version и PRD hash. Schema v3, отсутствующий state, повреждённый state и stale dry-run basis безопасно отклоняются.
 
 ## Публикация

@@ -244,3 +244,45 @@ def test_public_contracts_reject_fail_open_and_removed_surfaces() -> None:
     )
     for phrase in forbidden:
         assert phrase not in text
+
+
+@pytest.mark.ac("AC-CORRECTION-08")
+@pytest.mark.ac("AC-CORRECTION-09")
+@pytest.mark.ac("AC-CORRECTION-10")
+@pytest.mark.ac("AC-CORRECTION-11")
+def test_public_contracts_define_generic_correction_backtrack_route() -> None:
+    text = _public_contract_text()
+
+    required = (
+        "Старый `answer_id` бери из active-only projection текущего scope",
+        "Исправить можно любой ранее активный ответ в этом scope",
+        "обычный supersede текущего active answer",
+        "отдельный вопрос для разрешения конфликта",
+        "Уже отвеченный пункт не возвращается в `open`",
+        "structured JSON",
+        "без traceback",
+        "без private paths",
+        "один вопрос или одно действие",
+    )
+    for phrase in required:
+        assert phrase in text
+
+
+@pytest.mark.ac("AC-CORRECTION-09")
+@pytest.mark.ac("AC-CORRECTION-10")
+@pytest.mark.ac("AC-CORRECTION-11")
+def test_public_contracts_forbid_correction_overreach_wording() -> None:
+    text = _public_contract_text()
+
+    forbidden = (
+        "fixed questionnaire",
+        "service profile",
+        "профиль сервиса",
+        "semantic dedupe",
+        "parent/lineage/graph",
+        "new public CLI command",
+        "полную историю ответов",
+        "superseded answers пользователю",
+    )
+    for phrase in forbidden:
+        assert phrase not in text

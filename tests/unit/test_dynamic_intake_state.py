@@ -10,6 +10,7 @@ from prd_flow.contracts import (
     NextAction,
     PrdStatus,
     ProductScope,
+    QuestionnaireItem,
     ScopeBoundaryDecision,
 )
 from prd_flow.state_machine import (
@@ -22,6 +23,7 @@ from prd_flow.state_machine import (
     record_dry_run,
     register_intake_answer,
     register_intake_question,
+    replace_active_scope_questionnaire_items,
     require_active_prd,
     select_scope,
 )
@@ -270,6 +272,257 @@ def test_next_action_uses_saved_state_for_dry_run_ready_intake() -> None:
     assert state.intake_status is IntakeStatus.DRY_RUN
     assert state.next_action is NextAction.RUN_PRD_DRY_RUN
     assert determine_next_action(state) is NextAction.RUN_PRD_DRY_RUN
+
+
+@pytest.mark.ac("AC-CORRECTION-01")
+@pytest.mark.ac("AC-CORRECTION-03")
+@pytest.mark.ac("AC-CORRECTION-05")
+def test_non_last_active_answer_correction_preserves_other_answers() -> None:
+    state = _state()
+    for index, field in [(1, "audience"), (2, "problem"), (3, "expected_outcome")]:
+        state = commit_intake_turn(
+            state,
+            question=_question(index, changed_fields=[field]),
+            answer=_answer(
+                index,
+                changed_fields=[field],
+                boundary_updates={field: f"value-{index}"},
+            ),
+        )
+
+    corrected = _answer(
+        1,
+        changed_fields=["audience"],
+        boundary_updates={"audience": "corrected-value"},
+        supersedes_answer_id="a-1",
+    ).model_copy(update={"answer_id": "a-10", "answer_text": "corrected answer"}, deep=True)
+    state = register_intake_answer(state, corrected, boundary_updates=corrected.boundary_updates)
+
+    active_answers = {
+        record.decision_key: record.answer_id
+        for record in state.answer_records
+        if record.status == "active"
+    }
+    assert active_answers == {
+        "decision-1": "a-10",
+        "decision-2": "a-2",
+        "decision-3": "a-3",
+    }
+    assert sum(
+        1
+        for record in state.answer_records
+        if record.decision_key == "decision-1" and record.status == "active"
+    ) == 1
+    assert all(
+        item.status == "answered"
+        for item in state.questionnaire_items
+        if item.decision_key in {"decision-2", "decision-3"}
+    )
+
+
+@pytest.mark.ac("AC-CORRECTION-02")
+@pytest.mark.ac("AC-CORRECTION-07")
+def test_replacing_active_answer_requires_supersedes_before_state_changes() -> None:
+    state = commit_intake_turn(
+        _state(),
+        question=_question(1, changed_fields=["audience"]),
+        answer=_answer(1, changed_fields=["audience"], boundary_updates={"audience": "value"}),
+    )
+    before = state.model_dump(mode="json")
+
+    with pytest.raises(StateTransitionError) as exc_info:
+        register_intake_answer(
+            state,
+            _answer(
+                1,
+                changed_fields=["audience"],
+                boundary_updates={"audience": "corrected"},
+            ).model_copy(update={"answer_id": "a-2", "answer_text": "corrected"}, deep=True),
+        )
+
+    assert exc_info.value.code == "INTAKE_ANSWER_SUPERSEDES_REQUIRED"
+    assert state.model_dump(mode="json") == before
+
+
+@pytest.mark.ac("AC-CORRECTION-02")
+def test_invalid_supersede_target_rejects_wrong_decision_and_superseded_answer() -> None:
+    state = _state()
+    state = commit_intake_turn(
+        state,
+        question=_question(1, changed_fields=["audience"]),
+        answer=_answer(1, changed_fields=["audience"], boundary_updates={"audience": "value"}),
+    )
+    state = commit_intake_turn(
+        state,
+        question=_question(2, changed_fields=["problem"]),
+        answer=_answer(2, changed_fields=["problem"], boundary_updates={"problem": "value"}),
+    )
+
+    wrong_direction = _answer(
+        1,
+        changed_fields=["audience"],
+        boundary_updates={"audience": "corrected"},
+        supersedes_answer_id="a-2",
+    ).model_copy(update={"answer_id": "a-10", "answer_text": "corrected"}, deep=True)
+    with pytest.raises(StateTransitionError) as exc_info:
+        register_intake_answer(state, wrong_direction)
+    assert exc_info.value.code == "INTAKE_ANSWER_SUPERSEDES_INVALID"
+
+    corrected = wrong_direction.model_copy(
+        update={"answer_id": "a-11", "supersedes_answer_id": "a-1"},
+        deep=True,
+    )
+    state = register_intake_answer(state, corrected)
+
+    second_attempt = wrong_direction.model_copy(
+        update={"answer_id": "a-12", "supersedes_answer_id": "a-1"},
+        deep=True,
+    )
+    with pytest.raises(StateTransitionError) as exc_info:
+        register_intake_answer(state, second_attempt)
+    assert exc_info.value.code == "INTAKE_ANSWER_SUPERSEDES_INVALID"
+
+
+@pytest.mark.ac("AC-CORRECTION-07")
+@pytest.mark.ac("AC-CORRECTION-11")
+def test_duplicate_incoming_answer_id_is_rejected() -> None:
+    state = commit_intake_turn(
+        _state(),
+        question=_question(1),
+        answer=_answer(1),
+    )
+    state = register_intake_question(state, _question(2))
+    before = state.model_dump(mode="json")
+
+    with pytest.raises(StateTransitionError) as exc_info:
+        register_intake_answer(state, _answer(2).model_copy(update={"answer_id": "a-1"}))
+
+    assert exc_info.value.code == "INTAKE_ANSWER_CONFLICT"
+    assert state.model_dump(mode="json") == before
+
+
+@pytest.mark.ac("AC-CORRECTION-04")
+def test_pending_correction_question_recovers_through_regular_supersede() -> None:
+    state = _state()
+    state = commit_intake_turn(state, question=_question(1), answer=_answer(1))
+    state = commit_intake_turn(state, question=_question(2), answer=_answer(2))
+    state = register_intake_question(
+        state,
+        _question(3, decision_key="decision-1"),
+    )
+
+    correction = _answer(
+        3,
+        supersedes_answer_id="a-1",
+        decision_key="decision-1",
+    )
+    state = register_intake_answer(state, correction)
+
+    active_answers = {
+        record.decision_key: record.answer_id
+        for record in state.answer_records
+        if record.status == "active"
+    }
+    assert state.current_question_id is None
+    assert state.current_decision_key is None
+    assert active_answers == {"decision-1": "a-3", "decision-2": "a-2"}
+    assert state.intake_answers[0].status == "superseded"
+    assert state.intake_questions[-1].status == "answered"
+
+
+@pytest.mark.ac("AC-CORRECTION-01")
+@pytest.mark.ac("AC-CORRECTION-05")
+def test_wrong_direction_backtrack_replaces_current_pending_branch() -> None:
+    state = _state()
+    state = commit_intake_turn(state, question=_question(1), answer=_answer(1))
+    state = register_intake_question(state, _question(2))
+
+    correction = _answer(
+        1,
+        supersedes_answer_id="a-1",
+    ).model_copy(update={"answer_id": "a-2", "answer_text": "corrected answer"}, deep=True)
+    state = register_intake_answer(state, correction)
+
+    active_answers = [
+        record for record in state.answer_records if record.status == "active"
+    ]
+    items = {item.decision_key: item for item in state.questionnaire_items}
+
+    assert state.current_question_id is None
+    assert state.intake_questions[1].status == "superseded"
+    assert items["decision-2"].status == "replaced"
+    assert [(record.decision_key, record.answer_id) for record in active_answers] == [
+        ("decision-1", "a-2")
+    ]
+
+
+@pytest.mark.ac("AC-CORRECTION-05")
+def test_partial_questionnaire_snapshot_preserves_terminal_items() -> None:
+    state = commit_intake_turn(
+        _state(),
+        question=_question(1),
+        answer=_answer(1),
+    )
+    state = state.model_copy(
+        update={
+            "questionnaire_items": [
+                *state.questionnaire_items,
+                QuestionnaireItem(
+                    question_id="q-na",
+                    decision_key="decision-na",
+                    scope_id="scope-1",
+                    intent="No longer applicable",
+                    status="not_applicable",
+                    ask_count=1,
+                ),
+            ],
+        },
+        deep=True,
+    )
+
+    state = replace_active_scope_questionnaire_items(
+        state,
+        [
+            QuestionnaireItem(
+                question_id="q-2",
+                decision_key="decision-2",
+                scope_id="scope-1",
+                intent="Resolve a generic conflict",
+                status="open",
+                question_text="Resolve?",
+            )
+        ],
+    )
+
+    items = {item.decision_key: item for item in state.questionnaire_items}
+    assert items["decision-1"].status == "answered"
+    assert items["decision-1"].answer_id == "a-1"
+    assert items["decision-na"].status == "not_applicable"
+    assert items["decision-2"].status == "open"
+
+
+@pytest.mark.ac("AC-CORRECTION-05")
+def test_answered_questionnaire_item_cannot_be_reopened_by_snapshot_replace() -> None:
+    state = commit_intake_turn(
+        _state(),
+        question=_question(1),
+        answer=_answer(1),
+    )
+    before = state.model_dump(mode="json")
+
+    with pytest.raises(StateTransitionError) as exc_info:
+        replace_active_scope_questionnaire_items(
+            state,
+            [
+                state.questionnaire_items[0].model_copy(
+                    update={"status": "open", "answer_id": None},
+                    deep=True,
+                )
+            ],
+        )
+
+    assert exc_info.value.code == "INTAKE_ANSWER_CONFLICT"
+    assert state.model_dump(mode="json") == before
 
 
 def test_dry_run_packet_rejects_boundary_version_drift() -> None:

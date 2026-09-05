@@ -452,6 +452,35 @@ class IntakeAnswerRecord(StrictModel):
         return self
 
 
+class IntakeAnswerPayload(StrictModel):
+    question: IntakeQuestionRecord | None = None
+    answer: IntakeAnswerRecord
+    boundary_updates: dict[str, Any] | None = None
+    questionnaire_items: list[QuestionnaireItem] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def support_raw_answer_payload(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "answer" not in data:
+            return {
+                "answer": data,
+                "boundary_updates": data.get("boundary_updates"),
+            }
+        return data
+
+    @model_validator(mode="after")
+    def validate_payload_links(self) -> IntakeAnswerPayload:
+        if self.question is None:
+            return self
+        if self.question.question_id != self.answer.question_id:
+            raise ValueError("payload question and answer must share question_id")
+        if self.question.topic != self.answer.topic:
+            raise ValueError("payload question and answer must share topic")
+        if self.question.decision_key != self.answer.decision_key:
+            raise ValueError("payload question and answer must share decision_key")
+        return self
+
+
 class InitialTurn(StrictModel):
     question: IntakeQuestionRecord
     answer: IntakeAnswerRecord

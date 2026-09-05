@@ -173,7 +173,7 @@ def _intake_answer(
     )
 
 
-def _completed_intake_state() -> object:
+def _completed_intake_state(*, scope_boundary_answer: bool = False) -> object:
     state = create_session_state(
         session_id="session-1",
         prd_id="prd-1",
@@ -216,7 +216,17 @@ def _completed_intake_state() -> object:
         start=2,
     ):
         state = register_intake_question(state, _intake_question(topic, index))
-        state = register_intake_answer(state, _intake_answer(topic, index))
+        answer = (
+            _intake_answer(
+                topic,
+                index,
+                changed_fields=["primary_scenario"],
+                boundary_updates={"primary_scenario": "Primary deposit flow"},
+            )
+            if scope_boundary_answer and index == 2
+            else _intake_answer(topic, index)
+        )
+        state = register_intake_answer(state, answer)
     return state
 
 
@@ -321,18 +331,7 @@ def _approved_state():
 
 
 def _completed_intake_state_with_boundary_answer() -> object:
-    state = _completed_intake_state()
-    state = register_intake_answer(
-        state,
-        _intake_answer(
-            "scope",
-            2,
-            changed_fields=["primary_scenario"],
-            boundary_updates={"primary_scenario": "Primary deposit flow"},
-            supersedes_answer_id="a-2",
-        ),
-    )
-    return state
+    return _completed_intake_state(scope_boundary_answer=True)
 
 
 def _written_state_with_boundary_answer(metric_state: str = "confirmed"):

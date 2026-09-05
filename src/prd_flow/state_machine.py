@@ -63,7 +63,9 @@ CURRENT_OR_ALLOWED_SKIP = {
 
 
 class StateTransitionError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def current_document_basis(state: SessionState) -> DocumentBasis:
@@ -1112,13 +1114,20 @@ def _derive_intake_status(state: SessionState) -> IntakeStatus:
         return IntakeStatus.AWAITING_SCOPE_CHOICE
     if state.current_question_id is not None or state.current_decision_key is not None:
         return IntakeStatus.IN_PROGRESS
+    if any(
+        item.scope_id == _active_scope_id(state) and item.status == "open"
+        for item in state.questionnaire_items
+    ):
+        return IntakeStatus.IN_PROGRESS
     if state.dry_run_result is not None:
         return (
             IntakeStatus.COMPLETE
             if state.dry_run_result.status == "passed"
-            else IntakeStatus.DRY_RUN
+            else IntakeStatus.IN_PROGRESS
         )
-    if all(item.status == "answered" for item in state.intake_questions):
+    if state.intake_questions and all(
+        item.status in {"answered", "superseded"} for item in state.intake_questions
+    ):
         return IntakeStatus.DRY_RUN
     return IntakeStatus.IN_PROGRESS
 
@@ -1162,11 +1171,37 @@ def replace_active_scope_questionnaire_items(
     active_scope_id = _active_scope_id(state)
     if any(item.scope_id != active_scope_id for item in questionnaire_items):
         raise StateTransitionError("questionnaire snapshot must belong to the active scope")
+    current_items = {
+        item.decision_key: item
+        for item in state.questionnaire_items
+        if item.scope_id == active_scope_id
+    }
+    incoming_decision_keys = {item.decision_key for item in questionnaire_items}
+    for item in questionnaire_items:
+        current = current_items.get(item.decision_key)
+        if current is None or item.status != "open":
+            continue
+        if current.status in {"answered", "not_applicable"}:
+            raise StateTransitionError(
+                "answered questionnaire item cannot be reopened",
+                code="INTAKE_ANSWER_CONFLICT",
+            )
     replaced_items = [
         item for item in state.questionnaire_items if item.scope_id != active_scope_id
     ]
     replaced_items.extend(questionnaire_items)
-    return _touch(state, questionnaire_items=replaced_items)
+    replaced_items.extend(
+        item
+        for item in state.questionnaire_items
+        if item.scope_id == active_scope_id
+        and item.status in {"answered", "not_applicable"}
+        and item.decision_key not in incoming_decision_keys
+    )
+    projected = state.model_copy(update={"questionnaire_items": replaced_items}, deep=True)
+    return _touch(
+        projected,
+        intake_status=_derive_intake_status(projected),
+    )
 
 
 def select_scope(
@@ -1240,6 +1275,65 @@ def _questionnaire_item(state: SessionState, decision_key: str) -> Questionnaire
         (item for item in state.questionnaire_items if item.decision_key == decision_key),
         None,
     )
+
+
+def _intake_answer_by_id(state: SessionState, answer_id: str) -> IntakeAnswerRecord | None:
+    return next((item for item in state.intake_answers if item.answer_id == answer_id), None)
+
+
+def _answer_record_by_id(state: SessionState, answer_id: str) -> AnswerRecord | None:
+    return next((item for item in state.answer_records if item.answer_id == answer_id), None)
+
+
+def _validate_intake_answer_supersede(
+    state: SessionState,
+    answer: IntakeAnswerRecord,
+    *,
+    active_scope_id: str,
+) -> None:
+    if _intake_answer_by_id(state, answer.answer_id) is not None or _answer_record_by_id(
+        state, answer.answer_id
+    ) is not None:
+        raise StateTransitionError(
+            "duplicate intake answer id",
+            code="INTAKE_ANSWER_CONFLICT",
+        )
+
+    active_answer = next(
+        (
+            item
+            for item in state.answer_records
+            if item.scope_id == active_scope_id
+            and item.decision_key == answer.decision_key
+            and item.status == "active"
+        ),
+        None,
+    )
+    if answer.supersedes_answer_id is None:
+        if active_answer is not None:
+            raise StateTransitionError(
+                "supersedes_answer_id is required when replacing an active answer",
+                code="INTAKE_ANSWER_SUPERSEDES_REQUIRED",
+            )
+        return
+
+    superseded_answer = _intake_answer_by_id(state, answer.supersedes_answer_id)
+    superseded_record = _answer_record_by_id(state, answer.supersedes_answer_id)
+    if (
+        active_answer is None
+        or active_answer.answer_id != answer.supersedes_answer_id
+        or superseded_answer is None
+        or superseded_answer.status != "answered"
+        or superseded_answer.decision_key != answer.decision_key
+        or superseded_record is None
+        or superseded_record.status != "active"
+        or superseded_record.scope_id != active_scope_id
+        or superseded_record.decision_key != answer.decision_key
+    ):
+        raise StateTransitionError(
+            "supersedes_answer_id must reference an active answer in the active scope",
+            code="INTAKE_ANSWER_SUPERSEDES_INVALID",
+        )
 
 
 def register_intake_question(state: SessionState, question: IntakeQuestionRecord) -> SessionState:
@@ -1330,28 +1424,68 @@ def register_intake_answer(
         None,
     )
     if question is None:
-        raise StateTransitionError("unknown intake question")
+        raise StateTransitionError(
+            "unknown intake question",
+            code="INTAKE_ANSWER_STALE_QUESTION",
+        )
     if question.status == "superseded":
-        raise StateTransitionError("cannot answer a superseded question")
+        raise StateTransitionError(
+            "cannot answer a superseded question",
+            code="INTAKE_ANSWER_STALE_QUESTION",
+        )
     if answer.topic != question.topic:
-        raise StateTransitionError("answer topic does not match question topic")
+        raise StateTransitionError(
+            "answer topic does not match question topic",
+            code="INTAKE_ANSWER_STALE_QUESTION",
+        )
     if answer.decision_key != question.decision_key:
-        raise StateTransitionError("answer decision key does not match question")
+        raise StateTransitionError(
+            "answer decision key does not match question",
+            code="INTAKE_ANSWER_STALE_QUESTION",
+        )
     resolved_boundary_updates = dict(boundary_updates or answer.boundary_updates)
     if set(answer.changed_boundary_fields) != set(resolved_boundary_updates):
         raise StateTransitionError(
-            "changed boundary fields must match the provided boundary updates"
+            "changed boundary fields must match the provided boundary updates",
+            code="INTAKE_ANSWER_CONFLICT",
         )
-    if answer.supersedes_answer_id and not any(
-        item.answer_id == answer.supersedes_answer_id for item in state.intake_answers
-    ):
-        raise StateTransitionError("superseded answer does not exist")
     active_scope = _active_scope(state)
+    _validate_intake_answer_supersede(
+        state,
+        answer,
+        active_scope_id=active_scope.scope_id,
+    )
+    pending_question_to_replace: IntakeQuestionRecord | None = None
+    if state.current_question_id is not None and answer.question_id != state.current_question_id:
+        pending_question = next(
+            (
+                item
+                for item in state.intake_questions
+                if item.question_id == state.current_question_id and item.status == "pending"
+            ),
+            None,
+        )
+        if (
+            pending_question is None
+            or question.status != "answered"
+            or pending_question.decision_key == answer.decision_key
+        ):
+            raise StateTransitionError(
+                "answer does not match the pending question",
+                code="INTAKE_ANSWER_STALE_QUESTION",
+            )
+        pending_question_to_replace = pending_question
     questionnaire_item = _questionnaire_item(state, answer.decision_key)
     if questionnaire_item is None:
-        raise StateTransitionError("answer does not reference an active questionnaire item")
+        raise StateTransitionError(
+            "answer does not reference an active questionnaire item",
+            code="INTAKE_ANSWER_CONFLICT",
+        )
     if questionnaire_item.scope_id != active_scope.scope_id:
-        raise StateTransitionError("answer belongs to a different scope")
+        raise StateTransitionError(
+            "answer belongs to a different scope",
+            code="INTAKE_ANSWER_CONFLICT",
+        )
     answer = answer.model_copy(
         update={
             "answered_at": answer.answered_at or datetime.now(UTC),
@@ -1372,6 +1506,14 @@ def register_intake_answer(
     updated_questionnaire_items: list[QuestionnaireItem] = []
     for item in state.questionnaire_items:
         if item.decision_key != answer.decision_key:
+            if (
+                pending_question_to_replace is not None
+                and item.question_id == pending_question_to_replace.question_id
+            ):
+                updated_questionnaire_items.append(
+                    item.model_copy(update={"status": "replaced"}, deep=True)
+                )
+                continue
             updated_questionnaire_items.append(item)
             continue
         updated_questionnaire_items.append(
@@ -1425,10 +1567,26 @@ def register_intake_answer(
         break
     else:
         raise StateTransitionError("intake question disappeared while applying answer")
-    updated_questions = [
-        item if item.question_id != question.question_id else updated_question
-        for item in state.intake_questions
-    ]
+    updated_questions: list[IntakeQuestionRecord] = []
+    for item in state.intake_questions:
+        if item.question_id == question.question_id:
+            updated_questions.append(updated_question)
+            continue
+        if (
+            pending_question_to_replace is not None
+            and item.question_id == pending_question_to_replace.question_id
+        ):
+            updated_questions.append(
+                item.model_copy(
+                    update={
+                        "status": "superseded",
+                        "superseded_by": answer.answer_id,
+                    },
+                    deep=True,
+                )
+            )
+            continue
+        updated_questions.append(item)
     boundary_register = state.boundary_register
     boundary_payload = boundary_register.model_dump()
     if answer.boundary_updates:

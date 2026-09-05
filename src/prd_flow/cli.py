@@ -28,7 +28,7 @@ from .contracts import (
     AppConfig,
     ChangeClassification,
     CheckStatus,
-    IntakeAnswerRecord,
+    IntakeAnswerPayload,
     IntakeQuestionRecord,
     MetricDefinition,
     OpenQuestion,
@@ -187,6 +187,42 @@ SAFE_ERROR_DETAILS: dict[str, dict[str, object]] = {
     "CONFIG_CORRUPT": {
         "message": "Private configuration is corrupted and must be recreated.",
         "action": "Recreate private configuration before continuing.",
+    },
+    "INTAKE_ANSWER_PAYLOAD_INVALID": {
+        "message": "The intake answer payload is invalid.",
+        "action": "Rebuild the payload from IntakeAnswerPayload and retry the same answer.",
+    },
+    "INTAKE_ANSWER_SUPERSEDES_REQUIRED": {
+        "message": "This answer replaces an active decision and must name supersedes_answer_id.",
+        "action": (
+            "Call intake-status, take the active answer_id for the target decision_key, "
+            "and retry intake-answer with supersedes_answer_id."
+        ),
+    },
+    "INTAKE_ANSWER_SUPERSEDES_INVALID": {
+        "message": "supersedes_answer_id does not reference the active answer for this decision.",
+        "action": (
+            "Call intake-status again and retry with an active answer_id from the active scope "
+            "and the same decision_key."
+        ),
+    },
+    "INTAKE_ANSWER_STALE_QUESTION": {
+        "message": "The intake answer targets a stale or different pending question.",
+        "action": (
+            "Call intake-status and answer only the current question, or retry "
+            "as a valid supersede."
+        ),
+    },
+    "INTAKE_ANSWER_CONFLICT": {
+        "message": "The intake answer conflicts with the current intake state.",
+        "action": "Call intake-status, rebuild the answer from current state, and retry once.",
+    },
+    "INTAKE_ANSWER_STORAGE_FAILED": {
+        "message": "The intake answer was valid but could not be saved.",
+        "action": (
+            "Keep the current question/action pending and retry after private "
+            "storage is writable."
+        ),
     },
 }
 
@@ -703,37 +739,75 @@ def _handle_intake_question(private_root_arg: str | None, prd_id: str, file_path
 
 
 def _handle_intake_answer(private_root_arg: str | None, prd_id: str, file_path: str) -> int:
-    payload = json.loads(Path(file_path).read_text(encoding="utf-8"))
-    question_payload = payload.get("question")
-    answer_payload = payload.get("answer", payload)
-    answer = IntakeAnswerRecord.model_validate(answer_payload)
-    boundary_updates = payload.get("boundary_updates", answer_payload.get("boundary_updates", {}))
-    questionnaire_items = (
-        [QuestionnaireItem.model_validate(item) for item in payload.get("questionnaire_items", [])]
-        if "questionnaire_items" in payload
-        else None
-    )
-    question = (
-        IntakeQuestionRecord.model_validate(question_payload)
-        if question_payload is not None
-        else None
-    )
-    state = _load_state_or_error(_private_root(private_root_arg), prd_id)
+    try:
+        payload_data = json.loads(Path(file_path).read_text(encoding="utf-8"))
+        payload = IntakeAnswerPayload.model_validate(payload_data)
+    except json.JSONDecodeError:
+        _print_error(
+            "INTAKE_ANSWER_PAYLOAD_INVALID",
+            retryable=False,
+            details={"fields": ["<file-json>"], "error_count": 1},
+        )
+        return 1
+    except ValidationError as exc:
+        _print_error(
+            "INTAKE_ANSWER_PAYLOAD_INVALID",
+            retryable=False,
+            details=_validation_details(exc),
+        )
+        return 1
+    except OSError:
+        _print_error("INTAKE_ANSWER_PAYLOAD_INVALID", retryable=False)
+        return 1
+
+    private_root = _private_root(private_root_arg)
+    state = _load_state_or_error(private_root, prd_id)
     if state is None:
         return 1
     try:
         next_state = state
-        if question is not None:
+        if payload.question is not None:
             if next_state.current_question_id is None:
-                next_state = register_intake_question(next_state, question)
-            elif next_state.current_question_id != question.question_id:
-                raise ValueError("intake question does not match the pending question")
-        next_state = register_intake_answer(next_state, answer, boundary_updates=boundary_updates)
-        if questionnaire_items is not None:
-            next_state = replace_active_scope_questionnaire_items(next_state, questionnaire_items)
-        _save_state(_private_root(private_root_arg), next_state)
-    except (StateTransitionError, KeyError, ValidationError, ValueError, OSError):
-        print("intake-answer failed", file=sys.stderr)
+                if not any(
+                    item.question_id == payload.question.question_id
+                    for item in next_state.intake_questions
+                ):
+                    next_state = register_intake_question(next_state, payload.question)
+            elif (
+                next_state.current_question_id != payload.question.question_id
+                and not payload.answer.supersedes_answer_id
+            ):
+                raise StateTransitionError(
+                    "intake question does not match the pending question",
+                    code="INTAKE_ANSWER_STALE_QUESTION",
+                )
+        boundary_updates = (
+            payload.boundary_updates
+            if payload.boundary_updates is not None
+            else payload.answer.boundary_updates
+        )
+        next_state = register_intake_answer(
+            next_state,
+            payload.answer,
+            boundary_updates=boundary_updates,
+        )
+        if payload.questionnaire_items is not None:
+            next_state = replace_active_scope_questionnaire_items(
+                next_state,
+                payload.questionnaire_items,
+            )
+    except StateTransitionError as exc:
+        code = exc.code if exc.code in SAFE_ERROR_DETAILS else "INTAKE_ANSWER_CONFLICT"
+        _print_error(code, retryable=False)
+        return 1
+    except (KeyError, ValidationError, ValueError):
+        _print_error("INTAKE_ANSWER_CONFLICT", retryable=False)
+        return 1
+
+    try:
+        _save_state(private_root, next_state)
+    except (PathSafetyError, StorageError, OSError):
+        _print_error("INTAKE_ANSWER_STORAGE_FAILED", retryable=False)
         return 1
     _print_json(
         {

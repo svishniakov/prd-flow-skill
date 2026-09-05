@@ -6,6 +6,9 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
+import prd_flow.cli as cli
 from prd_flow.contracts import SessionState
 from prd_flow.paths import prepared_runtime_command
 
@@ -106,6 +109,25 @@ def _candidate_text() -> str:
     )
 
 
+def _assert_safe_intake_error(
+    result: subprocess.CompletedProcess[str],
+    *,
+    code: str,
+    private_root: Path,
+) -> dict:
+    assert result.returncode != 0
+    assert result.stderr == ""
+    error = json.loads(result.stdout)
+    assert error["status"] == "error"
+    assert error["code"] == code
+    assert error["retryable"] is False
+    assert error["message"]
+    assert error["action"]
+    assert "Traceback" not in result.stdout
+    assert str(private_root) not in result.stdout
+    return error
+
+
 def test_intake_answer_can_create_and_close_question_atomically(tmp_path: Path) -> None:
     private_root = tmp_path / "private"
     _run("session-create", private_root=private_root, stdin=_session_payload(tmp_path))
@@ -155,8 +177,227 @@ def test_intake_answer_failure_leaves_state_unchanged(tmp_path: Path) -> None:
         args=["--prd-id", "prd-1", "--file", str(payload_path)],
     )
 
-    assert result.returncode != 0
-    assert "intake-answer failed" in result.stderr
+    _assert_safe_intake_error(
+        result,
+        code="INTAKE_ANSWER_CONFLICT",
+        private_root=private_root,
+    )
+    assert state_path.read_text(encoding="utf-8") == before
+
+
+def test_intake_answer_invalid_payload_returns_safe_error(tmp_path: Path) -> None:
+    private_root = tmp_path / "private"
+    _run("session-create", private_root=private_root, stdin=_session_payload(tmp_path))
+    payload_path = tmp_path / "invalid-answer.json"
+    payload_path.write_text("{bad json", encoding="utf-8")
+
+    result = _run_result(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(payload_path)],
+    )
+
+    _assert_safe_intake_error(
+        result,
+        code="INTAKE_ANSWER_PAYLOAD_INVALID",
+        private_root=private_root,
+    )
+
+
+@pytest.mark.ac("AC-CORRECTION-02")
+@pytest.mark.ac("AC-CORRECTION-07")
+def test_intake_answer_missing_supersede_returns_safe_error_and_keeps_state(
+    tmp_path: Path,
+) -> None:
+    private_root = tmp_path / "private"
+    session_payload = json.loads(_session_payload(tmp_path))
+    initial_turn = _answer_payload()
+    session_payload["initial_turn"] = {
+        "question": initial_turn["question"],
+        "answer": initial_turn["answer"],
+        "boundary_updates": initial_turn["boundary_updates"],
+    }
+    _run("session-create", private_root=private_root, stdin=json.dumps(session_payload))
+    state_path = private_root / "sessions" / "prd-1" / "state.json"
+    before = state_path.read_text(encoding="utf-8")
+    correction = _answer_payload()["answer"] | {
+        "answer_id": "a-2",
+        "answer_text": "Adult users need a corrected flow.",
+        "normalized_answer": "Adult users need a corrected flow.",
+        "boundary_updates": {"audience": "Adult users"},
+    }
+    payload_path = tmp_path / "missing-supersede.json"
+    payload_path.write_text(json.dumps({"answer": correction}), encoding="utf-8")
+
+    result = _run_result(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(payload_path)],
+    )
+
+    _assert_safe_intake_error(
+        result,
+        code="INTAKE_ANSWER_SUPERSEDES_REQUIRED",
+        private_root=private_root,
+    )
+    assert state_path.read_text(encoding="utf-8") == before
+
+
+def test_intake_answer_invalid_supersede_returns_safe_error_and_keeps_state(
+    tmp_path: Path,
+) -> None:
+    private_root = tmp_path / "private"
+    session_payload = json.loads(_session_payload(tmp_path))
+    initial_turn = _answer_payload()
+    session_payload["initial_turn"] = {
+        "question": initial_turn["question"],
+        "answer": initial_turn["answer"],
+        "boundary_updates": initial_turn["boundary_updates"],
+    }
+    _run("session-create", private_root=private_root, stdin=json.dumps(session_payload))
+    state_path = private_root / "sessions" / "prd-1" / "state.json"
+    before = state_path.read_text(encoding="utf-8")
+    correction = _answer_payload()["answer"] | {
+        "answer_id": "a-2",
+        "answer_text": "Adult users need a corrected flow.",
+        "normalized_answer": "Adult users need a corrected flow.",
+        "boundary_updates": {"audience": "Adult users"},
+        "supersedes_answer_id": "missing-answer",
+    }
+    payload_path = tmp_path / "invalid-supersede.json"
+    payload_path.write_text(json.dumps({"answer": correction}), encoding="utf-8")
+
+    result = _run_result(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(payload_path)],
+    )
+
+    _assert_safe_intake_error(
+        result,
+        code="INTAKE_ANSWER_SUPERSEDES_INVALID",
+        private_root=private_root,
+    )
+    assert state_path.read_text(encoding="utf-8") == before
+
+
+def test_intake_answer_stale_question_returns_safe_error_and_keeps_state(
+    tmp_path: Path,
+) -> None:
+    private_root = tmp_path / "private"
+    _run("session-create", private_root=private_root, stdin=_session_payload(tmp_path))
+    first_question_path = tmp_path / "question-1.json"
+    first_question_path.write_text(json.dumps(_answer_payload()["question"]), encoding="utf-8")
+    _run(
+        "intake-question",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(first_question_path)],
+    )
+    state_path = private_root / "sessions" / "prd-1" / "state.json"
+    before = state_path.read_text(encoding="utf-8")
+    stale_payload = _answer_payload()
+    stale_payload["question"] = stale_payload["question"] | {
+        "question_id": "q-2",
+        "decision_key": "decision-2",
+        "question_text": "What separate decision should be captured?",
+    }
+    stale_payload["answer"] = stale_payload["answer"] | {
+        "answer_id": "a-2",
+        "question_id": "q-2",
+        "decision_key": "decision-2",
+        "answer_text": "Capture a separate decision.",
+        "normalized_answer": "Capture a separate decision.",
+    }
+    payload_path = tmp_path / "stale-question.json"
+    payload_path.write_text(json.dumps(stale_payload), encoding="utf-8")
+
+    result = _run_result(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(payload_path)],
+    )
+
+    _assert_safe_intake_error(
+        result,
+        code="INTAKE_ANSWER_STALE_QUESTION",
+        private_root=private_root,
+    )
+    assert state_path.read_text(encoding="utf-8") == before
+
+
+def test_intake_answer_duplicate_id_returns_conflict_and_keeps_state(tmp_path: Path) -> None:
+    private_root = tmp_path / "private"
+    session_payload = json.loads(_session_payload(tmp_path))
+    initial_turn = _answer_payload()
+    session_payload["initial_turn"] = {
+        "question": initial_turn["question"],
+        "answer": initial_turn["answer"],
+        "boundary_updates": initial_turn["boundary_updates"],
+    }
+    _run("session-create", private_root=private_root, stdin=json.dumps(session_payload))
+    next_question = _answer_payload()["question"] | {
+        "question_id": "q-2",
+        "decision_key": "decision-2",
+        "question_text": "What separate decision should be captured?",
+    }
+    question_path = tmp_path / "question-2.json"
+    question_path.write_text(json.dumps(next_question), encoding="utf-8")
+    _run(
+        "intake-question",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(question_path)],
+    )
+    state_path = private_root / "sessions" / "prd-1" / "state.json"
+    before = state_path.read_text(encoding="utf-8")
+    duplicate_answer = _answer_payload()["answer"] | {
+        "question_id": "q-2",
+        "decision_key": "decision-2",
+        "answer_text": "Capture a separate decision.",
+        "normalized_answer": "Capture a separate decision.",
+    }
+    payload_path = tmp_path / "duplicate-answer.json"
+    payload_path.write_text(json.dumps({"answer": duplicate_answer}), encoding="utf-8")
+
+    result = _run_result(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(payload_path)],
+    )
+
+    _assert_safe_intake_error(
+        result,
+        code="INTAKE_ANSWER_CONFLICT",
+        private_root=private_root,
+    )
+    assert state_path.read_text(encoding="utf-8") == before
+
+
+def test_intake_answer_storage_failure_returns_safe_error_and_keeps_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    private_root = tmp_path / "private"
+    _run("session-create", private_root=private_root, stdin=_session_payload(tmp_path))
+    payload_path = tmp_path / "answer.json"
+    payload_path.write_text(json.dumps(_answer_payload()), encoding="utf-8")
+    state_path = private_root / "sessions" / "prd-1" / "state.json"
+    before = state_path.read_text(encoding="utf-8")
+
+    def fail_save(_private_root: Path, _state: SessionState) -> None:
+        raise OSError("write failed")
+
+    monkeypatch.setattr(cli, "_save_state", fail_save)
+
+    return_code = cli._handle_intake_answer(str(private_root), "prd-1", str(payload_path))
+    captured = capsys.readouterr()
+
+    assert return_code == 1
+    assert captured.err == ""
+    error = json.loads(captured.out)
+    assert error["code"] == "INTAKE_ANSWER_STORAGE_FAILED"
+    assert "Traceback" not in captured.out
+    assert str(private_root) not in captured.out
     assert state_path.read_text(encoding="utf-8") == before
 
 

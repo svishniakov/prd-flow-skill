@@ -11,6 +11,7 @@ from prd_flow.contracts import (
     DocumentBasis,
     DryRunResult,
     InputContextSnapshot,
+    IntakeAnswerPayload,
     IntakeStatus,
     PrdStatus,
     ProcessStage,
@@ -253,6 +254,56 @@ def test_new_intake_contract_models_validate_scope_and_answer_rules() -> None:
             status="failed",
             gaps=[],
         )
+
+
+def test_intake_answer_payload_accepts_structured_and_raw_answer_shapes() -> None:
+    structured = IntakeAnswerPayload.model_validate(
+        {
+            "question": {
+                "question_id": "q-1",
+                "topic": "generic-topic",
+                "decision_key": "generic-decision",
+                "context": "Context",
+                "decision": "Capture a generic decision",
+                "reason": "The PRD needs this decision",
+                "question_text": "What generic decision should be captured?",
+            },
+            "answer": {
+                "answer_id": "a-1",
+                "question_id": "q-1",
+                "topic": "generic-topic",
+                "decision_key": "generic-decision",
+                "answer_text": "Use the generic answer.",
+            },
+            "questionnaire_items": [
+                {
+                    "question_id": "q-1",
+                    "decision_key": "generic-decision",
+                    "scope_id": "scope-1",
+                    "intent": "Capture a generic decision",
+                    "status": "answered",
+                    "ask_count": 1,
+                    "answer_id": "a-1",
+                }
+            ],
+        }
+    )
+    raw = IntakeAnswerPayload.model_validate(
+        {
+            "answer_id": "a-2",
+            "question_id": "q-2",
+            "topic": "generic-topic",
+            "decision_key": "new-generic-decision",
+            "answer_text": "Use another generic answer.",
+            "boundary_updates": {"confirmed_decisions": ["another generic answer"]},
+            "changed_boundary_fields": ["confirmed_decisions"],
+        }
+    )
+
+    assert structured.answer.answer_id == "a-1"
+    assert structured.questionnaire_items[0].status == "answered"
+    assert raw.answer.answer_id == "a-2"
+    assert raw.boundary_updates == {"confirmed_decisions": ["another generic answer"]}
 
 
 def test_revision_context_requires_clean_initial_and_linked_user_product() -> None:

@@ -53,12 +53,20 @@ def _write_json(path: Path, payload: dict) -> Path:
     return path
 
 
-def _session_payload(tmp_path: Path, *, initial_turn: dict | None = None) -> str:
+GENERIC_REQUEST = "Need a generic workflow decision captured as a PRD"
+
+
+def _session_payload(
+    tmp_path: Path,
+    *,
+    initial_turn: dict | None = None,
+    initial_request: str = "Need a safer deposit flow",
+) -> str:
     payload = {
         "session_id": "session-1",
         "prd_id": "prd-1",
         "document_ref": str(tmp_path / "prd.md"),
-        "initial_request": "Need a safer deposit flow",
+        "initial_request": initial_request,
         "source_versions": {},
     }
     if initial_turn is not None:
@@ -107,6 +115,522 @@ def _turn(
         "answer": answer,
         "boundary_updates": boundary_updates,
     }
+
+
+def _generic_question(question_index: int, decision_key: str, question_text: str) -> dict:
+    return {
+        "question_id": f"q-{question_index}",
+        "topic": "generic-topic",
+        "decision_key": decision_key,
+        "context": "Generic context",
+        "decision": f"Capture {decision_key}",
+        "reason": "The PRD needs this generic decision",
+        "question_text": question_text,
+        "changed_boundary_fields": ["confirmed_decisions"],
+    }
+
+
+def _generic_answer(
+    question_index: int,
+    answer_id: str,
+    decision_key: str,
+    answer_text: str,
+    *,
+    supersedes_answer_id: str | None = None,
+) -> dict:
+    answer = {
+        "answer_id": answer_id,
+        "question_id": f"q-{question_index}",
+        "topic": "generic-topic",
+        "decision_key": decision_key,
+        "answer_text": answer_text,
+        "normalized_answer": answer_text,
+        "changed_boundary_fields": ["confirmed_decisions"],
+        "boundary_updates": {"confirmed_decisions": [answer_text]},
+    }
+    if supersedes_answer_id is not None:
+        answer["supersedes_answer_id"] = supersedes_answer_id
+    return answer
+
+
+def _submit_generic_turn(
+    private_root: Path,
+    tmp_path: Path,
+    *,
+    question_index: int,
+    answer_id: str,
+    decision_key: str,
+    question_text: str,
+    answer_text: str,
+) -> None:
+    question_path = _write_json(
+        tmp_path / f"generic-q-{question_index}.json",
+        _generic_question(question_index, decision_key, question_text),
+    )
+    answer_path = _write_json(
+        tmp_path / f"generic-a-{answer_id}.json",
+        _generic_answer(question_index, answer_id, decision_key, answer_text),
+    )
+    _run(
+        "intake-question",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(question_path)],
+    )
+    _run(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(answer_path)],
+    )
+
+
+def _read_state(private_root: Path) -> dict:
+    state_path = private_root / "sessions" / "prd-1" / "state.json"
+    return json.loads(state_path.read_text(encoding="utf-8"))
+
+
+def _assert_cli_error(
+    result: subprocess.CompletedProcess[str],
+    *,
+    code: str,
+    private_root: Path,
+) -> None:
+    assert result.returncode != 0
+    assert result.stderr == ""
+    error = json.loads(result.stdout)
+    assert error["status"] == "error"
+    assert error["code"] == code
+    assert "Traceback" not in result.stdout
+    assert str(private_root) not in result.stdout
+
+
+@pytest.mark.ac("AC-CORRECTION-01")
+@pytest.mark.ac("AC-CORRECTION-03")
+def test_generic_correction_last_decision(tmp_path: Path) -> None:
+    private_root = tmp_path / "private"
+    _run(
+        "session-create",
+        private_root=private_root,
+        stdin=_session_payload(tmp_path, initial_request=GENERIC_REQUEST),
+    )
+    _submit_generic_turn(
+        private_root,
+        tmp_path,
+        question_index=1,
+        answer_id="a-1",
+        decision_key="generic-boundary",
+        question_text="Which generic boundary should the PRD capture?",
+        answer_text="Capture boundary A.",
+    )
+    _submit_generic_turn(
+        private_root,
+        tmp_path,
+        question_index=2,
+        answer_id="a-2",
+        decision_key="generic-outcome",
+        question_text="Which generic outcome should the PRD target?",
+        answer_text="Target outcome A.",
+    )
+
+    correction_path = _write_json(
+        tmp_path / "generic-last-correction.json",
+        {
+            "answer": _generic_answer(
+                2,
+                "a-3",
+                "generic-outcome",
+                "Target corrected outcome.",
+                supersedes_answer_id="a-2",
+            )
+        },
+    )
+    _run(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(correction_path)],
+    )
+
+    status = _run("intake-status", private_root=private_root, args=["--prd-id", "prd-1"])
+    active_answers = {
+        item["decision_key"]: item["answer_id"]
+        for item in status["active_projection"]["answer_records"]
+    }
+    persisted = _read_state(private_root)
+    old_answer = next(item for item in persisted["intake_answers"] if item["answer_id"] == "a-2")
+    assert active_answers == {"generic-boundary": "a-1", "generic-outcome": "a-3"}
+    assert old_answer["status"] == "superseded"
+
+
+@pytest.mark.ac("AC-CORRECTION-01")
+@pytest.mark.ac("AC-CORRECTION-03")
+@pytest.mark.ac("AC-CORRECTION-05")
+def test_generic_correction_earlier_non_last_decision(tmp_path: Path) -> None:
+    private_root = tmp_path / "private"
+    _run(
+        "session-create",
+        private_root=private_root,
+        stdin=_session_payload(tmp_path, initial_request=GENERIC_REQUEST),
+    )
+    for index, answer_id, decision_key in [
+        (1, "a-1", "generic-audience"),
+        (2, "a-2", "generic-rule"),
+        (3, "a-3", "generic-risk"),
+    ]:
+        _submit_generic_turn(
+            private_root,
+            tmp_path,
+            question_index=index,
+            answer_id=answer_id,
+            decision_key=decision_key,
+            question_text=f"What should {decision_key} contain?",
+            answer_text=f"{decision_key} answer.",
+        )
+
+    correction_path = _write_json(
+        tmp_path / "generic-earlier-correction.json",
+        {
+            "answer": _generic_answer(
+                1,
+                "a-4",
+                "generic-audience",
+                "Corrected generic audience answer.",
+                supersedes_answer_id="a-1",
+            )
+        },
+    )
+    _run(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(correction_path)],
+    )
+
+    status = _run("intake-status", private_root=private_root, args=["--prd-id", "prd-1"])
+    active_answers = {
+        item["decision_key"]: item["answer_id"]
+        for item in status["active_projection"]["answer_records"]
+    }
+    items = {
+        item["decision_key"]: item
+        for item in _read_state(private_root)["questionnaire_items"]
+    }
+    assert active_answers == {
+        "generic-audience": "a-4",
+        "generic-rule": "a-2",
+        "generic-risk": "a-3",
+    }
+    assert items["generic-rule"]["status"] == "answered"
+    assert items["generic-risk"]["status"] == "answered"
+
+
+@pytest.mark.ac("AC-CORRECTION-01")
+@pytest.mark.ac("AC-CORRECTION-03")
+@pytest.mark.ac("AC-CORRECTION-05")
+def test_generic_wrong_direction_correction_backtracks_from_current_question(
+    tmp_path: Path,
+) -> None:
+    private_root = tmp_path / "private"
+    _run(
+        "session-create",
+        private_root=private_root,
+        stdin=_session_payload(tmp_path, initial_request=GENERIC_REQUEST),
+    )
+    _submit_generic_turn(
+        private_root,
+        tmp_path,
+        question_index=1,
+        answer_id="a-1",
+        decision_key="generic-source",
+        question_text="Which source should be used?",
+        answer_text="Use source A.",
+    )
+    pending_question_path = _write_json(
+        tmp_path / "generic-pending-target.json",
+        _generic_question(2, "generic-target", "Which target should be used?"),
+    )
+    _run(
+        "intake-question",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(pending_question_path)],
+    )
+    backtrack_path = _write_json(
+        tmp_path / "generic-wrong-direction.json",
+        {
+            "answer": _generic_answer(
+                1,
+                "a-2",
+                "generic-source",
+                "Use corrected source.",
+                supersedes_answer_id="a-1",
+            )
+        },
+    )
+    _run(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(backtrack_path)],
+    )
+
+    status = _run("intake-status", private_root=private_root, args=["--prd-id", "prd-1"])
+    persisted = _read_state(private_root)
+    active_answers = {
+        item["decision_key"]: item["answer_id"]
+        for item in status["active_projection"]["answer_records"]
+    }
+    questions = {item["question_id"]: item for item in persisted["intake_questions"]}
+    items = {item["decision_key"]: item for item in persisted["questionnaire_items"]}
+
+    assert status["control_state"]["current_question_id"] is None
+    assert active_answers == {"generic-source": "a-2"}
+    assert questions["q-2"]["status"] == "superseded"
+    assert items["generic-target"]["status"] == "replaced"
+
+
+@pytest.mark.ac("AC-CORRECTION-01")
+def test_generic_additive_new_decision_does_not_require_supersede(tmp_path: Path) -> None:
+    private_root = tmp_path / "private"
+    _run(
+        "session-create",
+        private_root=private_root,
+        stdin=_session_payload(tmp_path, initial_request=GENERIC_REQUEST),
+    )
+    _submit_generic_turn(
+        private_root,
+        tmp_path,
+        question_index=1,
+        answer_id="a-1",
+        decision_key="generic-existing",
+        question_text="What existing generic decision should be captured?",
+        answer_text="Capture existing decision.",
+    )
+    _submit_generic_turn(
+        private_root,
+        tmp_path,
+        question_index=2,
+        answer_id="a-2",
+        decision_key="generic-new",
+        question_text="What new generic decision should be added?",
+        answer_text="Capture new decision.",
+    )
+
+    status = _run("intake-status", private_root=private_root, args=["--prd-id", "prd-1"])
+    active_answers = {
+        item["decision_key"]: item["answer_id"]
+        for item in status["active_projection"]["answer_records"]
+    }
+    assert active_answers == {"generic-existing": "a-1", "generic-new": "a-2"}
+
+
+@pytest.mark.ac("AC-CORRECTION-04")
+def test_generic_pending_correction_question_recovery(tmp_path: Path) -> None:
+    private_root = tmp_path / "private"
+    _run(
+        "session-create",
+        private_root=private_root,
+        stdin=_session_payload(tmp_path, initial_request=GENERIC_REQUEST),
+    )
+    _submit_generic_turn(
+        private_root,
+        tmp_path,
+        question_index=1,
+        answer_id="a-1",
+        decision_key="generic-requirement",
+        question_text="Which generic requirement should be captured?",
+        answer_text="Use requirement A.",
+    )
+    _submit_generic_turn(
+        private_root,
+        tmp_path,
+        question_index=2,
+        answer_id="a-2",
+        decision_key="generic-constraint",
+        question_text="Which generic constraint should be captured?",
+        answer_text="Use constraint A.",
+    )
+    correction_question_path = _write_json(
+        tmp_path / "generic-correction-question.json",
+        _generic_question(
+            3,
+            "generic-requirement",
+            "How should the generic requirement be corrected?",
+        ),
+    )
+    _run(
+        "intake-question",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(correction_question_path)],
+    )
+    correction_answer_path = _write_json(
+        tmp_path / "generic-pending-correction-answer.json",
+        {
+            "answer": _generic_answer(
+                3,
+                "a-3",
+                "generic-requirement",
+                "Use corrected requirement.",
+                supersedes_answer_id="a-1",
+            )
+        },
+    )
+    _run(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(correction_answer_path)],
+    )
+
+    status = _run("intake-status", private_root=private_root, args=["--prd-id", "prd-1"])
+    active_answers = {
+        item["decision_key"]: item["answer_id"]
+        for item in status["active_projection"]["answer_records"]
+    }
+    assert status["control_state"]["current_question_id"] is None
+    assert active_answers == {"generic-requirement": "a-3", "generic-constraint": "a-2"}
+
+
+@pytest.mark.ac("AC-CORRECTION-05")
+def test_generic_contradiction_after_dry_run_adds_separate_conflict_item(
+    tmp_path: Path,
+) -> None:
+    private_root = tmp_path / "private"
+    candidate_file = tmp_path / "generic-candidate.md"
+    candidate_file.write_text("# PRD\n\nGeneric candidate\n", encoding="utf-8")
+    _run(
+        "session-create",
+        private_root=private_root,
+        stdin=_session_payload(tmp_path, initial_request=GENERIC_REQUEST),
+    )
+    _submit_generic_turn(
+        private_root,
+        tmp_path,
+        question_index=1,
+        answer_id="a-1",
+        decision_key="generic-basis",
+        question_text="Which generic basis should be captured?",
+        answer_text="Use basis A.",
+    )
+    _submit_generic_turn(
+        private_root,
+        tmp_path,
+        question_index=2,
+        answer_id="a-2",
+        decision_key="generic-later",
+        question_text="Which generic later decision should be captured?",
+        answer_text="Use later decision A.",
+    )
+    conflict_question = "Which generic conflict-resolution decision should be captured?"
+    dry_run_payload = {
+        "pm_result": {"status": "failed", "gaps": [conflict_question]},
+        "questionnaire_items": [
+            {
+                "question_id": "q-1",
+                "decision_key": "generic-basis",
+                "scope_id": "scope-1",
+                "intent": "Capture generic-basis",
+                "status": "answered",
+                "ask_count": 1,
+                "question_text": "Which generic basis should be captured?",
+                "answer_id": "a-1",
+            },
+            {
+                "question_id": "q-2",
+                "decision_key": "generic-later",
+                "scope_id": "scope-1",
+                "intent": "Capture generic-later",
+                "status": "answered",
+                "ask_count": 1,
+                "question_text": "Which generic later decision should be captured?",
+                "answer_id": "a-2",
+            },
+            {
+                "question_id": "q-3",
+                "decision_key": "generic-conflict-resolution",
+                "scope_id": "scope-1",
+                "intent": "Resolve a generic dry-run contradiction",
+                "status": "open",
+                "ask_count": 0,
+                "question_text": conflict_question,
+            },
+        ],
+    }
+
+    _run(
+        "prd-dry-run",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(candidate_file)],
+        stdin=json.dumps(dry_run_payload),
+    )
+
+    persisted = _read_state(private_root)
+    items = {item["decision_key"]: item for item in persisted["questionnaire_items"]}
+    status = _run("intake-status", private_root=private_root, args=["--prd-id", "prd-1"])
+    assert items["generic-basis"]["status"] == "answered"
+    assert items["generic-basis"]["answer_id"] == "a-1"
+    assert items["generic-later"]["status"] == "answered"
+    assert items["generic-later"]["answer_id"] == "a-2"
+    assert items["generic-conflict-resolution"]["status"] == "open"
+    assert status["control_state"]["dry_run_status"] == "failed"
+    assert {
+        item["decision_key"]: item["answer_id"]
+        for item in status["active_projection"]["answer_records"]
+    } == {"generic-basis": "a-1", "generic-later": "a-2"}
+
+    conflict_question_path = _write_json(
+        tmp_path / "generic-conflict-question.json",
+        _generic_question(3, "generic-conflict-resolution", conflict_question),
+    )
+    conflict_answer_path = _write_json(
+        tmp_path / "generic-conflict-answer.json",
+        {
+            "answer": _generic_answer(
+                3,
+                "a-3",
+                "generic-conflict-resolution",
+                "Resolve the generic contradiction separately.",
+            )
+        },
+    )
+    _run(
+        "intake-question",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(conflict_question_path)],
+    )
+    _run(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(conflict_answer_path)],
+    )
+    later_replacement_path = _write_json(
+        tmp_path / "generic-later-replacement.json",
+        {
+            "answer": _generic_answer(
+                2,
+                "a-4",
+                "generic-later",
+                "Use corrected later decision.",
+                supersedes_answer_id="a-2",
+            )
+        },
+    )
+    _run(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(later_replacement_path)],
+    )
+
+    final_status = _run("intake-status", private_root=private_root, args=["--prd-id", "prd-1"])
+    final_answers = {
+        item["decision_key"]: item["answer_id"]
+        for item in final_status["active_projection"]["answer_records"]
+    }
+    final_items = {
+        item["decision_key"]: item for item in _read_state(private_root)["questionnaire_items"]
+    }
+
+    assert final_answers == {
+        "generic-basis": "a-1",
+        "generic-later": "a-4",
+        "generic-conflict-resolution": "a-3",
+    }
+    assert final_items["generic-later"]["status"] == "answered"
+    assert final_items["generic-conflict-resolution"]["status"] == "answered"
 
 
 @pytest.mark.ac("AC-FLOW-01")
