@@ -185,6 +185,41 @@ def test_intake_answer_failure_leaves_state_unchanged(tmp_path: Path) -> None:
     assert state_path.read_text(encoding="utf-8") == before
 
 
+def test_intake_answer_unknown_boundary_field_returns_safe_error_and_keeps_state(
+    tmp_path: Path,
+) -> None:
+    private_root = tmp_path / "private"
+    _run("session-create", private_root=private_root, stdin=_session_payload(tmp_path))
+
+    state_path = private_root / "sessions" / "prd-1" / "state.json"
+    before = state_path.read_text(encoding="utf-8")
+
+    broken_payload = _answer_payload()
+    broken_payload["question"]["changed_boundary_fields"] = ["conversation_ownership"]
+    broken_payload["answer"]["changed_boundary_fields"] = ["conversation_ownership"]
+    broken_payload["answer"]["boundary_updates"] = {
+        "conversation_ownership": "Use the existing lead ownership flow."
+    }
+    broken_payload["boundary_updates"] = {
+        "conversation_ownership": "Use the existing lead ownership flow."
+    }
+    payload_path = tmp_path / "unknown-boundary-field.json"
+    payload_path.write_text(json.dumps(broken_payload), encoding="utf-8")
+
+    result = _run_result(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(payload_path)],
+    )
+
+    _assert_safe_intake_error(
+        result,
+        code="INTAKE_ANSWER_BOUNDARY_FIELD_INVALID",
+        private_root=private_root,
+    )
+    assert state_path.read_text(encoding="utf-8") == before
+
+
 def test_intake_answer_invalid_payload_returns_safe_error(tmp_path: Path) -> None:
     private_root = tmp_path / "private"
     _run("session-create", private_root=private_root, stdin=_session_payload(tmp_path))

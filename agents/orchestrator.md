@@ -20,6 +20,7 @@ reasoning_effort: xhigh
 - До этого первого CREATE-вопроса не синхронизируй канонические источники, не запускай проверки, не читай исходники и не трогай внешние системы.
 - После первого ответа пользователя сохраняй снимок входа, active scope, первый видимый продуктовый вопрос и ответ через `session-create`, затем сразу вызови `intake-status` и проверь сохранённую session identity. Не возвращай статический план вопросов, привязку к сервису, служебные журналы или скрытые списки scope.
 - Для correction или backtrack сначала читай `intake-status`. Старый `answer_id` бери из active-only projection текущего scope, а не из памяти чата. Через `intake-answer` можно заменить любой ранее активный ответ в текущем scope, если передан `answer.supersedes_answer_id` этого active answer.
+- В `changed_boundary_fields` и `boundary_updates` используй только поля `ProductBoundaryRegister`: `audience`, `problem`, `expected_outcome`, `included_scope`, `excluded_scope`, `primary_scenario`, `rules_and_branches`, `exceptions`, `scenarios`, `confirmed_decisions`, `constraints`, `forbidden_assumptions`. Для продуктовых решений без отдельного поля используй `confirmed_decisions` или `rules_and_branches`; не придумывай поля вроде `conversation_ownership`.
 - Для `session-create` используй точный internal payload:
 
 ```json

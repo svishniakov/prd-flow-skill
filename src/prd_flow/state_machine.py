@@ -61,6 +61,10 @@ CURRENT_OR_ALLOWED_SKIP = {
     CheckStatus.SKIPPED_TECHNICAL_ERROR,
 }
 
+BOUNDARY_UPDATE_FIELDS = frozenset(ProductBoundaryRegister.model_fields) - frozenset(
+    {"version", "original_request", "answer_links", "answered_question_ids"}
+)
+
 
 class StateTransitionError(RuntimeError):
     def __init__(self, message: str, *, code: str | None = None) -> None:
@@ -1336,6 +1340,20 @@ def _validate_intake_answer_supersede(
         )
 
 
+def _validate_boundary_update_fields(
+    answer: IntakeAnswerRecord,
+    boundary_updates: dict[str, object],
+) -> None:
+    invalid_fields = sorted(
+        (set(answer.changed_boundary_fields) | set(boundary_updates)) - BOUNDARY_UPDATE_FIELDS
+    )
+    if invalid_fields:
+        raise StateTransitionError(
+            "boundary update fields must exist in ProductBoundaryRegister",
+            code="INTAKE_ANSWER_BOUNDARY_FIELD_INVALID",
+        )
+
+
 def register_intake_question(state: SessionState, question: IntakeQuestionRecord) -> SessionState:
     if _pending_scope_choice(state):
         raise StateTransitionError("scope choice is pending")
@@ -1449,6 +1467,7 @@ def register_intake_answer(
             "changed boundary fields must match the provided boundary updates",
             code="INTAKE_ANSWER_CONFLICT",
         )
+    _validate_boundary_update_fields(answer, resolved_boundary_updates)
     active_scope = _active_scope(state)
     _validate_intake_answer_supersede(
         state,

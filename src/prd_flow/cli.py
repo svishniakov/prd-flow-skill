@@ -192,6 +192,13 @@ SAFE_ERROR_DETAILS: dict[str, dict[str, object]] = {
         "message": "The intake answer payload is invalid.",
         "action": "Rebuild the payload from IntakeAnswerPayload and retry the same answer.",
     },
+    "INTAKE_ANSWER_BOUNDARY_FIELD_INVALID": {
+        "message": "The intake answer uses a boundary field that does not exist.",
+        "action": (
+            "Use an existing ProductBoundaryRegister field; for product-specific decisions, "
+            "retry with confirmed_decisions or rules_and_branches."
+        ),
+    },
     "INTAKE_ANSWER_SUPERSEDES_REQUIRED": {
         "message": "This answer replaces an active decision and must name supersedes_answer_id.",
         "action": (

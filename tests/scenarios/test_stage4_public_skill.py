@@ -263,6 +263,9 @@ def test_public_contracts_define_generic_correction_backtrack_route() -> None:
         "без traceback",
         "без private paths",
         "один вопрос или одно действие",
+        "Для продуктовых решений без отдельного поля используй `confirmed_decisions` "
+        "или `rules_and_branches`",
+        "не придумывай поля вроде `conversation_ownership`",
     )
     for phrase in required:
         assert phrase in text
