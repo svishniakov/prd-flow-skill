@@ -271,6 +271,18 @@ def test_public_contracts_define_generic_correction_backtrack_route() -> None:
         assert phrase in text
 
 
+def test_public_contracts_define_boundary_value_shapes_and_original_request_reuse() -> None:
+    text = _public_contract_text()
+
+    required = (
+        "Даже для одного пункта передавай массив",
+        "не создавай для него `intake-question`",
+        "не означает, что текущий вопрос потерян",
+    )
+    for phrase in required:
+        assert phrase in text
+
+
 @pytest.mark.ac("AC-CORRECTION-09")
 @pytest.mark.ac("AC-CORRECTION-10")
 @pytest.mark.ac("AC-CORRECTION-11")

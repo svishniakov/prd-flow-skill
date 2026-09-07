@@ -199,6 +199,13 @@ SAFE_ERROR_DETAILS: dict[str, dict[str, object]] = {
             "retry with confirmed_decisions or rules_and_branches."
         ),
     },
+    "INTAKE_ANSWER_BOUNDARY_VALUE_INVALID": {
+        "message": "The intake answer uses a boundary value with the wrong type.",
+        "action": (
+            "Use strings for audience, problem, expected_outcome, and primary_scenario; "
+            "use arrays of strings for every other writable boundary field."
+        ),
+    },
     "INTAKE_ANSWER_SUPERSEDES_REQUIRED": {
         "message": "This answer replaces an active decision and must name supersedes_answer_id.",
         "action": (

@@ -102,6 +102,16 @@ def _answer_payload() -> dict:
     }
 
 
+def _scope_answer_payload(boundary_updates: dict[str, object]) -> dict:
+    payload = _answer_payload()
+    changed_fields = list(boundary_updates)
+    payload["question"]["changed_boundary_fields"] = changed_fields
+    payload["answer"]["changed_boundary_fields"] = changed_fields
+    payload["answer"]["boundary_updates"] = boundary_updates
+    payload["boundary_updates"] = boundary_updates
+    return payload
+
+
 def _candidate_text() -> str:
     return (
         "# PRD\n\n## Audience\nAdult players\n\n## Problem\nUnexpected deposit friction\n\n"
@@ -215,6 +225,79 @@ def test_intake_answer_unknown_boundary_field_returns_safe_error_and_keeps_state
     _assert_safe_intake_error(
         result,
         code="INTAKE_ANSWER_BOUNDARY_FIELD_INVALID",
+        private_root=private_root,
+    )
+    assert state_path.read_text(encoding="utf-8") == before
+
+
+def test_intake_answer_list_boundary_fields_are_saved_with_declared_types(
+    tmp_path: Path,
+) -> None:
+    private_root = tmp_path / "private"
+    _run("session-create", private_root=private_root, stdin=_session_payload(tmp_path))
+
+    boundary_updates = {
+        "included_scope": ["Handle incoming messages"],
+        "excluded_scope": ["Start outbound conversations"],
+        "primary_scenario": "A customer starts a conversation.",
+        "rules_and_branches": ["Only the customer can start a conversation"],
+    }
+    payload_path = tmp_path / "list-boundary-fields.json"
+    payload_path.write_text(
+        json.dumps(_scope_answer_payload(boundary_updates)),
+        encoding="utf-8",
+    )
+
+    report = _run(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(payload_path)],
+    )
+
+    assert report["status"] == "ok"
+    state = SessionState.model_validate_json(
+        (private_root / "sessions" / "prd-1" / "state.json").read_text(encoding="utf-8")
+    )
+    assert state.boundary_register.included_scope == ["Handle incoming messages"]
+    assert state.boundary_register.excluded_scope == ["Start outbound conversations"]
+    assert state.boundary_register.primary_scenario == "A customer starts a conversation."
+    assert state.boundary_register.rules_and_branches == [
+        "Only the customer can start a conversation"
+    ]
+
+
+def test_intake_answer_scalar_for_list_boundary_field_returns_safe_error(
+    tmp_path: Path,
+) -> None:
+    private_root = tmp_path / "private"
+    _run("session-create", private_root=private_root, stdin=_session_payload(tmp_path))
+
+    state_path = private_root / "sessions" / "prd-1" / "state.json"
+    before = state_path.read_text(encoding="utf-8")
+    payload_path = tmp_path / "scalar-list-boundary-field.json"
+    payload_path.write_text(
+        json.dumps(
+            _scope_answer_payload(
+                {
+                    "included_scope": "Handle incoming messages",
+                    "excluded_scope": "Start outbound conversations",
+                    "primary_scenario": "A customer starts a conversation.",
+                    "rules_and_branches": "Only the customer can start a conversation",
+                }
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    result = _run_result(
+        "intake-answer",
+        private_root=private_root,
+        args=["--prd-id", "prd-1", "--file", str(payload_path)],
+    )
+
+    _assert_safe_intake_error(
+        result,
+        code="INTAKE_ANSWER_BOUNDARY_VALUE_INVALID",
         private_root=private_root,
     )
     assert state_path.read_text(encoding="utf-8") == before

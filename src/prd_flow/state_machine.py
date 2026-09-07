@@ -4,6 +4,8 @@ import json
 from datetime import UTC, datetime
 from typing import Literal
 
+from pydantic import ValidationError
+
 from prd_flow.canonical_sources import CanonicalReadiness
 from prd_flow.contracts import (
     AnswerRecord,
@@ -1354,6 +1356,21 @@ def _validate_boundary_update_fields(
         )
 
 
+def _validate_boundary_update_values(
+    boundary_register: ProductBoundaryRegister,
+    boundary_updates: dict[str, object],
+) -> None:
+    boundary_payload = boundary_register.model_dump()
+    boundary_payload.update(boundary_updates)
+    try:
+        ProductBoundaryRegister.model_validate(boundary_payload)
+    except ValidationError as exc:
+        raise StateTransitionError(
+            "boundary update values must match ProductBoundaryRegister field types",
+            code="INTAKE_ANSWER_BOUNDARY_VALUE_INVALID",
+        ) from exc
+
+
 def register_intake_question(state: SessionState, question: IntakeQuestionRecord) -> SessionState:
     if _pending_scope_choice(state):
         raise StateTransitionError("scope choice is pending")
@@ -1468,6 +1485,7 @@ def register_intake_answer(
             code="INTAKE_ANSWER_CONFLICT",
         )
     _validate_boundary_update_fields(answer, resolved_boundary_updates)
+    _validate_boundary_update_values(state.boundary_register, resolved_boundary_updates)
     active_scope = _active_scope(state)
     _validate_intake_answer_supersede(
         state,
