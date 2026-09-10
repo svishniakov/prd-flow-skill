@@ -727,6 +727,11 @@ def _handle_intake_status(private_root_arg: str | None, prd_id: str) -> int:
     state = _load_state_or_error(_private_root(private_root_arg), prd_id)
     if state is None:
         return 1
+    try:
+        active_projection = active_product_context(state)
+    except StateTransitionError:
+        _print_error("SESSION_STATE_CORRUPT", retryable=False)
+        return 1
     _print_json(
         {
             "status": "ok",
@@ -741,7 +746,7 @@ def _handle_intake_status(private_root_arg: str | None, prd_id: str) -> int:
                 if state.dry_run_result is None
                 else state.dry_run_result.status,
             },
-            "active_projection": active_product_context(state),
+            "active_projection": active_projection,
         }
     )
     return 0
@@ -1064,7 +1069,13 @@ def _handle_prd_dry_run(private_root_arg: str | None, prd_id: str, file_path: st
             }
         )
         return 0
-    except (StateTransitionError, KeyError, ValidationError, ValueError, OSError):
+    except StateTransitionError as exc:
+        if exc.code == "SESSION_STATE_CORRUPT":
+            _print_error("SESSION_STATE_CORRUPT", retryable=False)
+        else:
+            print("prd-dry-run failed", file=sys.stderr)
+        return 1
+    except (KeyError, ValidationError, ValueError, OSError):
         print("prd-dry-run failed", file=sys.stderr)
         return 1
 

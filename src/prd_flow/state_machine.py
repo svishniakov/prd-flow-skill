@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -1018,12 +1019,54 @@ def _active_scope_boundary_decisions(state: SessionState) -> list[ScopeBoundaryD
     return [item for item in state.scope_boundary_decisions if item.scope_id == scope_id]
 
 
+def _active_boundary_decisions(state: SessionState) -> dict[str, object]:
+    scope_id = _active_scope_id(state)
+    scope_ids = {scope.scope_id for scope in state.product_scopes}
+    accepted = [answer for answer in state.intake_answers if answer.status != "pending"]
+    answers = {answer.answer_id: answer for answer in accepted}
+    records = {record.answer_id: record for record in state.answer_records}
+    if (
+        len(answers) != len(accepted)
+        or len(records) != len(state.answer_records)
+        or answers.keys() != records.keys()
+    ):
+        raise StateTransitionError(
+            "intake answer ownership is inconsistent", code="SESSION_STATE_CORRUPT"
+        )
+    for answer in accepted:
+        record = records[answer.answer_id]
+        expected_status = "active" if answer.status == "answered" else "superseded"
+        if (
+            record.scope_id not in scope_ids
+            or record.decision_key != answer.decision_key
+            or record.status != expected_status
+        ):
+            raise StateTransitionError(
+                "intake answer ownership is inconsistent", code="SESSION_STATE_CORRUPT"
+            )
+
+    decisions = {}
+    # Replay accepted updates: superseded answers may still own unchanged fields.
+    for answer in accepted:
+        if records[answer.answer_id].scope_id != scope_id:
+            continue
+        for field, value in answer.boundary_updates.items():
+            if field in BOUNDARY_UPDATE_FIELDS:
+                decisions[field] = {
+                    "value": deepcopy(value),
+                    "source_answer_id": answer.answer_id,
+                    "decision_key": answer.decision_key,
+                }
+    return decisions
+
+
 def active_product_context(state: SessionState) -> dict[str, object]:
     active_scope = _active_scope(state)
     return {
         "scope": active_scope.model_dump(mode="json"),
         "input_context_snapshot": state.input_context_snapshot.model_dump(mode="json"),
         "boundary_version": state.boundary_register.version,
+        "decisions": _active_boundary_decisions(state),
         "questionnaire_items": [
             item.model_dump(mode="json") for item in _active_questionnaire_items(state)
         ],
