@@ -52,21 +52,32 @@ def test_public_entry_router_recognizes_four_scenarios() -> None:
     )
 
 
+@pytest.mark.ac("AC-ENTRY-01")
+@pytest.mark.ac("AC-ENTRY-04")
+def test_public_entry_router_accepts_native_skill_mention() -> None:
+    mention = "[$prd-flow](/Users/example/.codex/skills/prd-flow/SKILL.md)"
+
+    assert detect_entry_scenario(mention) is EntryScenario.CREATE
+    assert detect_entry_scenario(f"{mention} Продолжи работу над PRD-123") is (
+        EntryScenario.RESUME
+    )
+    assert detect_entry_scenario(f"{mention} sync canonical sources") is (
+        EntryScenario.SYNC_CANONICAL_SOURCES
+    )
+
+
+@pytest.mark.ac("AC-ENTRY-01")
+def test_public_contract_accepts_native_skill_mention_as_same_token() -> None:
+    marker = "[$prd-flow](.../SKILL.md)"
+
+    assert marker in Path("SKILL.md").read_text(encoding="utf-8")
+    assert marker in Path("agents/orchestrator.md").read_text(encoding="utf-8")
+
+
 @pytest.mark.ac("AC-ENTRY-04")
 def test_route_entry_command_reports_sync_without_starting_review() -> None:
     result = subprocess.run(
-        [
-            "uv",
-            "run",
-            "--project",
-            str(Path.cwd()),
-            "--no-sync",
-            "--no-python-downloads",
-            "python",
-            "-m",
-            "prd_flow",
-            "route-entry",
-        ],
+        prepared_runtime_command(Path.cwd(), "route-entry"),
         input=json.dumps({"request": "$prd-flow sync canonical sources"}),
         cwd=Path.cwd(),
         check=True,
@@ -81,18 +92,7 @@ def test_route_entry_command_reports_sync_without_starting_review() -> None:
 @pytest.mark.ac("AC-ENTRY-01")
 def test_route_entry_command_treats_jira_url_token_as_create() -> None:
     result = subprocess.run(
-        [
-            "uv",
-            "run",
-            "--project",
-            str(Path.cwd()),
-            "--no-sync",
-            "--no-python-downloads",
-            "python",
-            "-m",
-            "prd_flow",
-            "route-entry",
-        ],
+        prepared_runtime_command(Path.cwd(), "route-entry"),
         input=json.dumps(
             {"request": "$prd-flow Проверь https://acme.atlassian.net/browse/PROJ-123"}
         ),

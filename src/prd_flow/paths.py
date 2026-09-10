@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import os
-import shutil
-import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -59,48 +57,18 @@ def ensure_private_dir(path: Path) -> Path:
 
 def prepared_runtime_command(skill_root: Path, internal_command: str) -> list[str]:
     return [
-        "uv",
-        "run",
-        "--project",
-        str(skill_root),
-        "--no-sync",
-        "--no-python-downloads",
-        "--quiet",
-        "python",
+        str(skill_root.absolute() / ".venv" / "bin" / "python"),
+        "-I",
+        "-B",
         "-m",
         "prd_flow",
         internal_command,
     ]
 
 
-def dependency_setup_command(skill_root: Path) -> list[str]:
-    return ["uv", "sync", "--project", str(skill_root), "--frozen", "--no-python-downloads"]
-
-
 def check_runtime_environment(skill_root: Path) -> None:
-    if shutil.which("uv") is None:
-        raise RuntimeEnvironmentError("uv is not installed or not on PATH")
     minimum_python = (3, 12)
     if sys.version_info[:2] < minimum_python:
         raise RuntimeEnvironmentError("Python 3.12 or newer is required")
-    command = [
-        "uv",
-        "run",
-        "--project",
-        str(skill_root),
-        "--no-sync",
-        "--no-python-downloads",
-        "python",
-        "--version",
-    ]
-    result = subprocess.run(
-        command,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        setup = " ".join(dependency_setup_command(skill_root))
-        raise RuntimeEnvironmentError(
-            "prepared environment is unavailable; run setup explicitly: " + setup
-        )
+    if Path(sys.prefix).resolve() != (skill_root / ".venv").resolve():
+        raise RuntimeEnvironmentError("the installed skill interpreter is not active")

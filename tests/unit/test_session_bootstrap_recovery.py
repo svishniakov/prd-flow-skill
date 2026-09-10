@@ -306,10 +306,6 @@ def test_pre_check_blocks_when_write_probe_fails(tmp_path: Path, monkeypatch) ->
 
 def test_runtime_error_classification_is_specific() -> None:
     assert (
-        cli._runtime_error_code(RuntimeEnvironmentError("uv is not installed or not on PATH"))
-        == "RUNTIME_UV_UNAVAILABLE"
-    )
-    assert (
         cli._runtime_error_code(RuntimeEnvironmentError("Python 3.12 or newer is required"))
         == "RUNTIME_PYTHON_UNSUPPORTED"
     )

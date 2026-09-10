@@ -106,6 +106,10 @@ JIRA_BROWSE_URL_RE = re.compile(
     r"^https://[^/\s]+\.atlassian\.net/browse/[A-Z][A-Z0-9]+-\d+$",
     re.IGNORECASE,
 )
+PRD_FLOW_NATIVE_MENTION_RE = re.compile(
+    r"^\[\$prd-flow\]\((?:[^()\r\n]+/)?SKILL\.md\)",
+    re.IGNORECASE,
+)
 CONFIGURE_FAILURE_MESSAGE = "configure failed"
 PROJECT_DISTRIBUTION_NAME = "prd-flow-skill"
 APPROVED_INTAKE_COMMANDS = {
@@ -118,11 +122,22 @@ APPROVED_INTAKE_COMMANDS = {
 }
 
 SAFE_ERROR_DETAILS: dict[str, dict[str, object]] = {
+    "INTAKE_QUESTION_PAYLOAD_INVALID": {
+        "message": "The intake question payload is invalid.",
+        "action": (
+            "Pass a flat question object via --file as documented in "
+            "references/runtime-contract.md; do not wrap it in question."
+        ),
+    },
+    "INTAKE_QUESTION_CONFLICT": {
+        "message": "The intake question conflicts with the current intake state.",
+        "action": "Read intake-status and use the current question and decision identifiers.",
+    },
     "SESSION_CREATE_PAYLOAD_INVALID": {
         "message": "Session create payload is invalid.",
         "action": (
-            "Rebuild the payload from SessionCreatePayload and retry without asking "
-            "the user again."
+            "Rebuild the session JSON from references/runtime-contract.md "
+            "and retry without asking the user again."
         ),
     },
     "SESSION_STORE_TEMPORARY_FAILURE": {
@@ -142,24 +157,21 @@ SAFE_ERROR_DETAILS: dict[str, dict[str, object]] = {
             "outside the repository."
         ),
     },
-    "RUNTIME_UV_UNAVAILABLE": {
-        "message": "uv is not available on PATH.",
-        "action": "Install or restore uv on PATH, then run pre-check again.",
-    },
     "RUNTIME_PYTHON_UNSUPPORTED": {
         "message": "The active Python runtime is older than 3.12.",
-        "action": "Select Python 3.12 or newer and prepare the runtime explicitly.",
+        "action": "Stop and report an incompatible installation; do not change it in-session.",
     },
     "RUNTIME_ENV_UNAVAILABLE": {
         "message": "The prepared runtime cannot start.",
         "action": (
-            "After user approval, run the existing setup command in the skill root "
-            "and retry pre-check."
+            "Use the installed skill interpreter from references/runtime-contract.md. "
+            "If that interpreter cannot start, stop and report the installation defect; "
+            "do not install or sync dependencies in-session."
         ),
     },
     "RUNTIME_VERSION_MISMATCH": {
         "message": "The loaded runtime version does not match the current skill contract.",
-        "action": "Update or reinstall the skill from the confirmed source before continuing.",
+        "action": "Stop and report a skill version mismatch; do not update the skill in-session.",
     },
     "SESSION_STATE_MISSING": {
         "message": "No saved session state exists for this PRD.",
@@ -368,13 +380,17 @@ def main(argv: list[str] | None = None) -> int:
 
 def detect_entry_scenario(request: str) -> EntryScenario:
     normalized = request.strip()
-    lowered = normalized.lower()
-    for prefix in ("$prd-flow", "prd-flow", "prd flow", "прд-флоу"):
-        if lowered.startswith(prefix):
-            command = normalized[len(prefix) :].strip()
-            break
+    native_mention = PRD_FLOW_NATIVE_MENTION_RE.match(normalized)
+    if native_mention:
+        command = normalized[native_mention.end() :].strip()
     else:
-        command = normalized
+        lowered = normalized.lower()
+        for prefix in ("$prd-flow", "prd-flow", "prd flow", "прд-флоу"):
+            if lowered.startswith(prefix):
+                command = normalized[len(prefix) :].strip()
+                break
+        else:
+            command = normalized
     command_lower = command.lower()
     if command_lower == "sync canonical sources":
         return EntryScenario.SYNC_CANONICAL_SOURCES
@@ -482,8 +498,6 @@ def _project_version(skill_root: Path) -> str:
 
 def _runtime_error_code(error: RuntimeEnvironmentError) -> str:
     message = str(error)
-    if "uv is not installed" in message:
-        return "RUNTIME_UV_UNAVAILABLE"
     if "Python 3.12" in message:
         return "RUNTIME_PYTHON_UNSUPPORTED"
     return "RUNTIME_ENV_UNAVAILABLE"
@@ -734,13 +748,28 @@ def _handle_intake_status(private_root_arg: str | None, prd_id: str) -> int:
 
 
 def _handle_intake_question(private_root_arg: str | None, prd_id: str, file_path: str) -> int:
-    payload = json.loads(Path(file_path).read_text(encoding="utf-8"))
-    question = IntakeQuestionRecord.model_validate(payload)
+    try:
+        payload = json.loads(Path(file_path).read_text(encoding="utf-8"))
+        question = IntakeQuestionRecord.model_validate(payload)
+    except ValidationError as exc:
+        _print_error("INTAKE_QUESTION_PAYLOAD_INVALID", details=_validation_details(exc))
+        return 1
+    except (json.JSONDecodeError, OSError):
+        _print_error("INTAKE_QUESTION_PAYLOAD_INVALID")
+        return 1
     state = _load_state_or_error(_private_root(private_root_arg), prd_id)
     if state is None:
         return 1
-    state = register_intake_question(state, question)
-    _save_state(_private_root(private_root_arg), state)
+    try:
+        state = register_intake_question(state, question)
+    except (StateTransitionError, ValueError):
+        _print_error("INTAKE_QUESTION_CONFLICT")
+        return 1
+    try:
+        _save_state(_private_root(private_root_arg), state)
+    except (PathSafetyError, StorageError, OSError):
+        _print_error("SESSION_STORE_UNAVAILABLE")
+        return 1
     _print_json(
         {
             "status": "ok",

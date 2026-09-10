@@ -38,12 +38,17 @@ def test_private_storage_outside_git_repo_is_allowed(tmp_path) -> None:
 
 
 @pytest.mark.ac("AC-ENTRY-01")
-def test_runtime_command_uses_explicit_project_and_no_sync(tmp_path) -> None:
+def test_runtime_command_uses_installed_interpreter(tmp_path) -> None:
     command = prepared_runtime_command(tmp_path / "skill", "pre-check")
 
-    assert command[:4] == ["uv", "run", "--project", str(tmp_path / "skill")]
-    assert "--no-sync" in command
-    assert "--no-python-downloads" in command
+    assert command == [
+        str(tmp_path / "skill" / ".venv" / "bin" / "python"),
+        "-I",
+        "-B",
+        "-m",
+        "prd_flow",
+        "pre-check",
+    ]
 
 
 @pytest.mark.ac("AC-LANG-02")

@@ -8,6 +8,8 @@ PRD Flow v2 - skill для одного PRD, одного пользовател
 $prd-flow <idea, document, or action>
 ```
 
+При выборе PRD Flow через список скиллов Codex передаёт этот же явный запуск как `[$prd-flow](.../SKILL.md)`.
+
 ## Что делает
 
 - Создаёт PRD из идеи или Jira-задачи.
@@ -43,10 +45,12 @@ $prd-flow <idea, document, or action>
 
 ## Локальная проверка
 
-Подготовка окружения:
+Установленный скилл запускается напрямую; настройка окружения не входит в PRD-сеанс. Полный контракт всех команд и JSON находится в [references/runtime-contract.md](references/runtime-contract.md).
+
+Проверка установленного скилла:
 
 ```bash
-uv sync --project <skill-root> --frozen --no-python-downloads
+"<skill-root>/.venv/bin/python" -I -B -m prd_flow pre-check
 ```
 
 Быстрая валидация skill:
