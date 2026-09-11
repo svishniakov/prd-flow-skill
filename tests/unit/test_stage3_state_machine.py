@@ -80,8 +80,8 @@ def _source_versions() -> dict[SourceName, str]:
 def _readiness() -> CanonicalReadiness:
     return CanonicalReadiness(
         prd_template_available=True,
-        product_area_confirmed=True,
-        primary_metric_confirmed=True,
+        product_areas_available=True,
+        metric_tree_available=True,
     )
 
 
@@ -569,7 +569,9 @@ def _fresh_replacement_answer() -> IntakeAnswerRecord:
             lambda: RevisionContext(
                 origin="ai-slops",
                 kind="editorial",
-                input_hash=current_document_basis(_approved_state_with_boundary_answer()).document_hash,
+                input_hash=current_document_basis(
+                    _approved_state_with_boundary_answer()
+                ).document_hash,
                 output_hash=hash_prd_text(_prd_text() + "\nAI polish.\n"),
                 applied_changes=["copy-polish"],
             ),
@@ -1319,6 +1321,35 @@ def test_next_action_restores_current_step() -> None:
     state = _written_state()
 
     assert determine_next_action(state).value == "run-language-review"
+
+
+def test_targeted_binding_stales_approved_checks_but_repeat_is_noop() -> None:
+    from prd_flow.contracts import CanonicalSourceBinding
+    from prd_flow.state_machine import bind_canonical_sources
+
+    state = _approved_state()
+    bindings = {
+        name: CanonicalSourceBinding(
+            configured_url=f"https://example.test/{name.value}",
+            outcome="snapshot",
+            snapshot_id=f"{name.value}-1234",
+            remote_version=version,
+        )
+        for name, version in state.source_versions.items()
+    }
+    state = state.model_copy(update={"canonical_source_bindings": bindings})
+    assert bind_canonical_sources(state, bindings) is state
+    changed = dict(bindings)
+    changed[SourceName.METRIC_TREE] = bindings[SourceName.METRIC_TREE].model_copy(
+        update={"snapshot_id": "metric_tree-5678"}
+    )
+    updated = bind_canonical_sources(state, changed)
+    assert updated.prd_status is PrdStatus.REVIEW
+    assert updated.publication_approval is None
+    assert TEMPLATE_CHECK_KEY in stale_check_keys(updated)
+    assert updated.next_action.value == "run-template-check"
+    assert updated.product_area_confirmed == state.product_area_confirmed
+    assert updated.metric == state.metric
 
 
 @pytest.mark.ac("AC-STATE-05")

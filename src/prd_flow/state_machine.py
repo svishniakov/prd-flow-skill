@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import ValidationError
 
-from prd_flow.canonical_sources import CanonicalReadiness
+from prd_flow.canonical_sources import CanonicalReadiness, source_basis
 from prd_flow.contracts import (
     AnswerRecord,
     ChangeClassification,
@@ -421,7 +421,7 @@ def save_prd_revision(
                 return _rebase_checks(
                     next_state,
                     {PRODUCT_CHECK_KEY, SEQUENTIAL_CHECK_KEY},
-            )
+                )
             return next_state
         return _stale_checks(
             state,
@@ -479,6 +479,26 @@ def apply_canonical_source_change(state: SessionState, changed_versions: dict) -
         next_action=NextAction.RUN_TEMPLATE_CHECK,
         publication_approval=None,
     )
+
+
+def bind_canonical_sources(state: SessionState, bindings: dict) -> SessionState:
+    versions = {name: item.remote_version for name, item in bindings.items() if item.snapshot_id}
+    if state.canonical_source_bindings == bindings and state.source_versions == versions:
+        return state
+    basis_changed = source_basis(state.canonical_source_bindings) != source_basis(bindings)
+    updated = state
+    if basis_changed:
+        if state.document_revision:
+            updated = apply_canonical_source_change(state, versions or state.source_versions)
+        if state.dry_run_result is not None:
+            updated = _invalidate_active_prd_basis(updated)
+            if state.document_revision:
+                updated = _touch(
+                    updated,
+                    stage=ProcessStage.TEMPLATE_CHECK,
+                    next_action=NextAction.RUN_TEMPLATE_CHECK,
+                )
+    return _touch(updated, canonical_source_bindings=bindings, source_versions=versions)
 
 
 def add_open_question(state: SessionState, question: OpenQuestion) -> SessionState:
@@ -1090,6 +1110,7 @@ def build_dry_run_generation_packet(
                 "active_scope_id": state.active_scope_id,
                 "boundary_version": state.boundary_register.version,
                 "active_projection": active_projection,
+                "canonical_sources": source_basis(state.canonical_source_bindings),
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -1530,6 +1551,17 @@ def register_intake_answer(
     _validate_boundary_update_fields(answer, resolved_boundary_updates)
     _validate_boundary_update_values(state.boundary_register, resolved_boundary_updates)
     active_scope = _active_scope(state)
+    existing_answer = _intake_answer_by_id(state, answer.answer_id)
+    existing_record = _answer_record_by_id(state, answer.answer_id)
+    replay_answer = answer.model_copy(update={"boundary_updates": resolved_boundary_updates})
+    if (
+        existing_answer is not None
+        and existing_record is not None
+        and existing_record.scope_id == active_scope.scope_id
+        and existing_answer.model_dump(exclude={"answered_at"})
+        == replay_answer.model_dump(exclude={"answered_at"})
+    ):
+        return state
     _validate_intake_answer_supersede(
         state,
         answer,

@@ -109,8 +109,8 @@ def _approved_state(
         state,
         CanonicalReadiness(
             prd_template_available=True,
-            product_area_confirmed=True,
-            primary_metric_confirmed=True,
+            product_areas_available=True,
+            metric_tree_available=True,
         ),
     )
     state, _ = record_template_check_result(state, passed=True)
@@ -145,8 +145,8 @@ def _approved_state(
         ),
         CanonicalReadiness(
             prd_template_available=True,
-            product_area_confirmed=True,
-            primary_metric_confirmed=True,
+            product_areas_available=True,
+            metric_tree_available=True,
         ),
     )
     approval = PublicationApproval(

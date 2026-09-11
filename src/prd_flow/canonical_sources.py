@@ -6,19 +6,21 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
-from pydantic import Field, model_validator
+from pydantic import Field, computed_field, model_validator
 
 from prd_flow.contracts import (
     AppConfig,
+    CanonicalSourceBinding,
     CanonicalSourceConfig,
     McpConnectionConfig,
+    SessionState,
     SourceAvailability,
     SourceName,
     StrictModel,
 )
 from prd_flow.paths import ensure_private_dir
 from prd_flow.redaction import canonicalize_prd_text, hash_prd_text
-from prd_flow.storage import atomic_write_json, atomic_write_text, read_model
+from prd_flow.storage import CorruptedStateError, atomic_write_json, atomic_write_text, read_model
 
 BUILTIN_TEMPLATE_VERSION = "builtin-prd-template-v2"
 
@@ -51,7 +53,7 @@ class AtlassianVersionResponse(StrictModel):
 
     @model_validator(mode="after")
     def available_response_has_version(self) -> AtlassianVersionResponse:
-        if self.available and not self.version:
+        if self.available and not (self.version or "").strip():
             raise ValueError("available version response must include version")
         return self
 
@@ -64,7 +66,7 @@ class AtlassianPageResponse(StrictModel):
 
     @model_validator(mode="after")
     def available_response_has_complete_page(self) -> AtlassianPageResponse:
-        if self.available and (not self.version or self.markdown is None):
+        if self.available and (not (self.version or "").strip() or self.markdown is None):
             raise ValueError("available page response must include version and markdown")
         return self
 
@@ -88,15 +90,16 @@ class SourceSyncResult(StrictModel):
 
 class CanonicalReadiness(StrictModel):
     prd_template_available: bool
-    product_area_confirmed: bool
-    primary_metric_confirmed: bool
+    product_areas_available: bool
+    metric_tree_available: bool
 
+    @computed_field
     @property
-    def can_approve(self) -> bool:
+    def all_sources_available(self) -> bool:
         return (
             self.prd_template_available
-            and self.product_area_confirmed
-            and self.primary_metric_confirmed
+            and self.product_areas_available
+            and self.metric_tree_available
         )
 
 
@@ -167,9 +170,7 @@ def build_initial_config(payload: SetupPayload) -> AppConfig:
             name=name,
             url=None if skipped else url,
             skipped=skipped,
-            availability=SourceAvailability.SKIPPED
-            if skipped
-            else SourceAvailability.CONFIGURED,
+            availability=SourceAvailability.SKIPPED if skipped else SourceAvailability.CONFIGURED,
         )
 
     return AppConfig(
@@ -207,6 +208,17 @@ def load_app_config(private_root: Path) -> AppConfig:
 
 def save_initial_config(private_root: Path, payload: SetupPayload) -> AppConfig:
     config = build_initial_config(payload)
+    if config_path(private_root).exists():
+        try:
+            previous = load_app_config(private_root)
+        except (CorruptedStateError, UnicodeError):
+            previous = None
+        if previous is not None:
+            for name, source in config.sources.items():
+                old = previous.sources[name]
+                if source.url == old.url and source.skipped == old.skipped:
+                    config.sources[name] = old
+            config.publication_targets = previous.publication_targets
     save_app_config(private_root, config)
     return config
 
@@ -271,8 +283,8 @@ def canonical_readiness(config: AppConfig) -> CanonicalReadiness:
     metric_tree = config.sources[SourceName.METRIC_TREE]
     return CanonicalReadiness(
         prd_template_available=bool(template.snapshot_id),
-        product_area_confirmed=bool(product_areas.snapshot_id),
-        primary_metric_confirmed=bool(metric_tree.snapshot_id),
+        product_areas_available=bool(product_areas.snapshot_id),
+        metric_tree_available=bool(metric_tree.snapshot_id),
     )
 
 
@@ -292,7 +304,7 @@ def _sync_skipped_or_builtin(
     text = load_builtin_template(skill_root)
     snapshot_id = _snapshot_id(source.name, BUILTIN_TEMPLATE_VERSION, text)
     path = snapshot_path(private_root, snapshot_id)
-    if not path.exists():
+    if source.snapshot_id != snapshot_id or not _has_usable_snapshot(private_root, source):
         atomic_write_text(path, text)
 
     changed = (
@@ -350,7 +362,7 @@ def _sync_configured_source(
         if (
             version.version == source.remote_version
             and source.snapshot_id
-            and snapshot_path(private_root, source.snapshot_id).exists()
+            and _has_usable_snapshot(private_root, source)
         ):
             return SourceSyncResult(
                 name=source.name,
@@ -403,7 +415,13 @@ def _failed_result(source: CanonicalSourceConfig, error: str) -> SourceSyncResul
 
 
 def _has_usable_snapshot(private_root: Path, source: CanonicalSourceConfig) -> bool:
-    return bool(source.snapshot_id) and snapshot_path(private_root, source.snapshot_id).exists()
+    if not source.snapshot_id or not source.remote_version:
+        return False
+    try:
+        text = read_snapshot(private_root, source.snapshot_id)
+    except (OSError, UnicodeError):
+        return False
+    return _snapshot_id(source.name, source.remote_version, text) == source.snapshot_id
 
 
 def _apply_result_to_source(
@@ -435,3 +453,155 @@ def _apply_result_to_source(
 def _snapshot_id(name: SourceName, version: str, text: str) -> str:
     content_hash = hash_prd_text(f"{version}\n{text}").removeprefix("sha256:")
     return f"{name.value}-{content_hash[:16]}"
+
+
+class CanonicalSyncPayload(StrictModel):
+    versions: dict[SourceName, AtlassianVersionResponse] = Field(default_factory=dict)
+    pages: dict[SourceName, AtlassianPageResponse] = Field(default_factory=dict)
+
+
+def validate_targeted_payload(
+    private_root: Path,
+    config: AppConfig,
+    payload: CanonicalSyncPayload,
+    mode: SyncMode,
+) -> None:
+    if _atlassian_is_skipped(config):
+        return
+    for name, source in config.sources.items():
+        if source.skipped or not source.url:
+            continue
+        if mode is SyncMode.NORMAL:
+            version = payload.versions.get(name)
+            page = payload.pages.get(name)
+            if (
+                version is not None
+                and page is not None
+                and version.available
+                and page.available
+                and version.version != page.version
+            ):
+                raise ValueError("page version contradicts the version response")
+            if version is None and name in payload.pages:
+                page = payload.pages[name]
+                version = AtlassianVersionResponse(available=page.available, version=page.version)
+            if version is None:
+                raise ValueError("configured source requires an explicit version response")
+            if not version.available:
+                continue
+            if version.version == source.remote_version and _has_usable_snapshot(
+                private_root, source
+            ):
+                continue
+        if name not in payload.pages:
+            raise ValueError("configured source requires an explicit page response")
+
+
+def current_source_binding(source: CanonicalSourceConfig) -> CanonicalSourceBinding:
+    if source.skipped and source.name is not SourceName.PRD_TEMPLATE:
+        outcome = "skipped"
+    elif source.availability is SourceAvailability.UNAVAILABLE:
+        outcome = "unavailable"
+    elif (
+        source.name is SourceName.PRD_TEMPLATE and source.remote_version == BUILTIN_TEMPLATE_VERSION
+    ):
+        outcome = "built-in"
+    elif source.snapshot_id:
+        outcome = "snapshot"
+    else:
+        outcome = "unavailable"
+    return CanonicalSourceBinding(
+        configured_url=source.url,
+        outcome=outcome,
+        snapshot_id=source.snapshot_id,
+        remote_version=source.remote_version,
+        reason="Atlassian is unavailable" if outcome == "unavailable" else None,
+    )
+
+
+def source_basis(bindings: dict[SourceName, CanonicalSourceBinding]) -> dict:
+    return {
+        name.value: {
+            "configured_url": binding.configured_url,
+            "snapshot_id": binding.snapshot_id,
+            "remote_version": binding.remote_version,
+            "content_outcome": "snapshot" if binding.snapshot_id else binding.outcome,
+        }
+        for name, binding in bindings.items()
+    }
+
+
+def canonical_sources_status(
+    private_root: Path,
+    state: SessionState,
+    config: AppConfig | None,
+) -> dict:
+    sources = {}
+    processed = config is not None
+    expected_versions = {}
+    for name in SourceName:
+        source = config.sources[name] if config else None
+        binding = state.canonical_source_bindings.get(name)
+        current = (
+            current_source_binding(source)
+            if source
+            and source.availability is not SourceAvailability.CONFIGURED
+            and (source.snapshot_id or name is not SourceName.PRD_TEMPLATE)
+            else None
+        )
+        stale = binding is not None and (current is None or binding != current)
+        # Diagnostics do not change the identity of the source.
+        if binding and current:
+            stale = binding.model_dump(exclude={"reason"}) != current.model_dump(exclude={"reason"})
+        selected = binding or current
+        markdown = None
+        reason = None
+        if selected and selected.snapshot_id:
+            try:
+                markdown = read_snapshot(private_root, selected.snapshot_id)
+                if _snapshot_id(name, selected.remote_version, markdown) != selected.snapshot_id:
+                    raise ValueError("snapshot content does not match its identity")
+            except (OSError, UnicodeError, ValueError):
+                markdown = None
+                reason = "The promised snapshot cannot be read; synchronize this source again."
+                stale = binding is not None
+        elif selected:
+            reason = selected.reason or "Source was explicitly skipped."
+        else:
+            reason = (
+                "Canonical source has not been synchronized yet."
+                if source
+                else "Canonical source configuration is missing."
+            )
+        valid = binding is not None and not stale
+        if binding:
+            if binding.snapshot_id:
+                valid = valid and markdown is not None
+                expected_versions[name] = binding.remote_version
+            if binding.outcome == "built-in":
+                valid = valid and name is SourceName.PRD_TEMPLATE
+            if binding.outcome == "skipped":
+                valid = (
+                    valid
+                    and name is not SourceName.PRD_TEMPLATE
+                    and bool(source and source.skipped)
+                )
+        processed = processed and valid
+        sources[name.value] = {
+            "configured_url": source.url if source else None,
+            "skipped": source.skipped if source else None,
+            "current_identity": current.model_dump(mode="json") if current else None,
+            "session_binding": binding.model_dump(mode="json") if binding else None,
+            "markdown": markdown,
+            "reason": reason or (selected.reason if selected else None),
+            "stale": stale,
+        }
+    processed = bool(processed and expected_versions == state.source_versions)
+    return {
+        "configuration_status": "configured" if config else "missing",
+        "sources_processed": processed,
+        "next_action": state.next_action.value
+        if processed
+        else ("sync-canonical-sources" if config else "configure"),
+        "sources": sources,
+    }

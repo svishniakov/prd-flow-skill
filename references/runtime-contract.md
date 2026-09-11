@@ -34,11 +34,11 @@
 | --- | --- | --- | --- |
 | `pre-check` | Нет | Нет | `status`, `ready_for_intake`, `blocking_errors`; при готовности также версия runtime, Python, schema и готовность записи |
 | `configure` | Объект конфигурации источников | Нет | `status: configured` или `skipped` |
-| `sync-canonical-sources` | Объект `versions` и `pages` | Нет | `status: ok`, `summary`; необязательный флаг `--force` |
+| `sync-canonical-sources` | Объект `versions` и `pages` | Нет | `status: ok`, `summary`; необязательные `--force` и `--prd-id <prd-id>`; с `--prd-id` также `prd_id`, `session_bound`, `sources_processed` |
 | `route-entry` | `{"request": "<полное сообщение>"}` | Нет | `status: ok`, `scenario` |
 | `session-create` | Объект сессии | Нет | `status: ok`, `state_saved: true`, `schema_version: 4`, `idempotent_replay`, `write_attempts`, `max_retries`, `stage`, `next_action` |
 | `session-status --prd-id <prd-id>` | Нет | Нет | `status: ok`, `state` с версией документа и состоянием процесса |
-| `intake-status --prd-id <prd-id>` | Нет | Нет | `status: ok`, `control_state`, `active_projection` |
+| `intake-status --prd-id <prd-id>` | Нет | Нет | `status: ok`, `control_state`, `active_projection`, `canonical_sources` |
 | `intake-question --prd-id <prd-id> --file <question.json>` | Нет | Плоский объект вопроса, без внешнего `question` | `status: ok`, `question_id`, `decision_key`, `topic` |
 | `intake-answer --prd-id <prd-id> --file <answer.json>` | Нет | Объект с обязательным `answer` | `status: ok`, `boundary_version`, `topic` |
 | `scope-select --prd-id <prd-id> --file <scope.json>` | Нет | Объект выбора scope | `status: ok`, `active_scope_id`, `intake_status` |
@@ -65,6 +65,18 @@
 ```bash
 "<skill-root>/.venv/bin/python" -I -B -m prd_flow session-create < "<scratch>/session.json"
 "<skill-root>/.venv/bin/python" -I -B -m prd_flow intake-status --prd-id "<prd-id>"
+```
+
+Из `canonical_sources` получи настроенные URL всех трёх источников. Если конфигурации нет, нужна штатная настройка с пользователем; автоматический `configure {}` запрещён. Через разрешённый Atlassian-инструмент прочитай версии и нужные страницы по правилам normal/force ниже. Сохрани фактические ответы в `<scratch>/sources.json`, затем выполни:
+
+```bash
+"<skill-root>/.venv/bin/python" -I -B -m prd_flow sync-canonical-sources --prd-id "<prd-id>" < "<scratch>/sources.json"
+"<skill-root>/.venv/bin/python" -I -B -m prd_flow intake-status --prd-id "<prd-id>"
+```
+
+При `session_bound: true` и `sources_processed: true` прочитай Markdown всех доступных источников из повторного `intake-status`, включая неизменённый кэш и встроенный шаблон. Сверь правила с исходным запросом и `active_projection.decisions`; конфликт уточни следующим вопросом. Только затем продолжай интервью по одному ходу:
+
+```bash
 "<skill-root>/.venv/bin/python" -I -B -m prd_flow intake-question --prd-id "<prd-id>" --file "<scratch>/question.json"
 "<skill-root>/.venv/bin/python" -I -B -m prd_flow intake-answer --prd-id "<prd-id>" --file "<scratch>/answer.json"
 "<skill-root>/.venv/bin/python" -I -B -m prd_flow intake-status --prd-id "<prd-id>"
@@ -72,6 +84,23 @@
 ```
 
 После каждого изменяющего вызова дождись его результата. При ошибке не переходи к следующему шагу. `intake-status` читает сессию по переданному `--prd-id`; JSON с `session_id` ему не нужен. Ответ команды не содержит `session_id`: не пытайся проверять отсутствующее поле. Подтверждение создания берётся из `session-create.state_saved`, состояние читается по тому же `prd_id` и в том же хранилище.
+
+### Источники в intake-status
+
+`canonical_sources` содержит:
+
+- `configuration_status`: `configured` или `missing`. При `missing` следующий шаг `configure`; исходный запрос остаётся сохранённым. Повреждённая конфигурация даёт ошибку, а не добровольный пропуск источников.
+- `sources_processed`: все три источника обработаны для выбранной сессии, настройки и снимки совпадают, обещанное содержание читается.
+- `next_action`: `configure`, `sync-canonical-sources` или текущее действие интервью.
+- `sources`: объект с ключами `prd_template`, `product_areas`, `metric_tree`.
+
+Каждый элемент `sources` содержит `configured_url` (строка или `null`), `skipped` (boolean, при отсутствии конфигурации `null`), `current_identity` (текущее состояние общего источника или `null`), `session_binding` (привязка выбранной сессии или `null`), `markdown` (текст или `null`), `reason` (объяснение или `null`) и `stale` (boolean).
+
+У `current_identity` и `session_binding` одна форма: `configured_url`, `outcome`, `snapshot_id`, `remote_version`, `reason`. `outcome` принимает `snapshot`, `built-in`, `unavailable`, `skipped`. Снимок и его настоящая версия появляются парой; при отсутствии снимка оба поля `null`. `unavailable` всегда содержит причину и может иметь читаемый кэш. `built-in` допустим только для PRD Template. Эти объекты создаёт runtime; передавать готовую привязку в payload нельзя.
+
+До привязки может быть выдан общий кэш с `session_binding: null`; это ещё не разрешает новый вопрос. После привязки `markdown` всегда относится к `session_binding.snapshot_id`. Если общий снимок или URL изменился, `current_identity` и `session_binding` расходятся, `stale: true`, `sources_processed: false`. Старый текст служит устаревшим контекстом до повторной адресной синхронизации. Он не подменяется новым молча. Кэш адреса A не заменяет недоступный адрес B.
+
+После sync снова читай `intake-status`. Пути и версии не заменяют Markdown, а `sources_processed` не доказывает осмысленное чтение моделью. Полученный текст нужно прочитать и сверить с сохранёнными решениями. Доступность Product Areas и Metric Tree не меняет подтверждение области или метрики пользователем.
 
 ### Актуальные решения в intake-status
 
@@ -118,6 +147,8 @@
 ```
 
 Обязательны непустые строки `session_id`, `prd_id`, `document_ref`, `initial_request`. `source_versions` необязателен, по умолчанию `{}`; его ключи только `prd_template`, `product_areas`, `metric_tree`, значения строки. `language` необязателен, по умолчанию `ru`.
+
+`source_versions` не создаёт привязку и не заменяет обработку источников. Старые сессии schema v4 без привязок читаются штатно и требуют синхронизации перед новым вопросом.
 
 Идентификаторы создай один раз для нового сеанса; используй уникальный суффикс, чтобы новая проверка той же идеи не попала в прежнюю сессию. При повторе сохранения идентификаторы и исходный JSON не меняются. Для пустого запуска первый ответ на открыватель становится `initial_request`, `initial_turn` отсутствует. Для запуска с постановкой добавь `initial_turn` из уже заданного первого продуктового вопроса и ответа:
 
@@ -200,6 +231,8 @@
 
 При исправлении ответа сначала прочитай `intake-status`, возьми активный `answer_id` нужного решения и передай его как `answer.supersedes_answer_id`. Новый `answer_id` уникален. `decision_key` остаётся тем же. Если исправляющий вопрос уже открыт, используй его `question_id`. Правила разрешения противоречий описаны в [workflow.md](workflow.md).
 
+Ответ на зарегистрированный вопрос старой сессии, допустимая коррекция и идемпотентный повтор сохраняются даже до обработки источников. После записи выполни требуемую синхронизацию до нового вопроса. Новая inline-пара с `question` проходит ту же проверку источников, что `intake-question`.
+
 ### Поля boundary_updates
 
 | Тип | Разрешённые поля |
@@ -237,7 +270,29 @@
 
 `configure` настраивает ссылки на продуктовые источники, а не Python. Вызывается только при настройке этих источников пользователем, не при каждой сессии. Поля необязательны: `source_urls` (объект с ключами `prd_template`, `product_areas`, `metric_tree`, значения строка или `null`), `skipped_sources` (массив этих же имён), `atlassian_skipped`, `sequential_thinking_skipped` (boolean, по умолчанию `false`). Не сбрасывай существующий конфиг через `{}` без решения пользователя.
 
-`sync-canonical-sources` принимает `versions` и `pages`, объекты с теми же именами источников. Данные предварительно читаются через доступный Atlassian-инструмент; Python не вызывает MCP. Каждая запись `versions`: `available` (boolean, по умолчанию `true`), `version` (строка или `null`), `error` (строка или `null`). При `available: true` версия обязательна. Каждая запись `pages` содержит те же поля и `markdown` (строка или `null`); для доступной страницы обязательны версия и Markdown. Недоступность передавай как `{"available": false, "error": "<причина>"}`. Отсутствующие `versions` и `pages` означают `{}`; конфигурация должна уже существовать. Флаг `--force` обновляет снимки принудительно, без запуска проверки документа.
+`sync-canonical-sources` принимает `versions` и `pages`, объекты с теми же именами источников. Данные предварительно читаются через разрешённый Atlassian-инструмент; Python не вызывает MCP. Каждая запись `versions`: `available` (boolean, по умолчанию `true`), `version` (строка или `null`), `error` (строка или `null`). При `available: true` версия обязательна. Каждая запись `pages` содержит те же поля и `markdown` (строка или `null`); для доступной страницы обязательны версия и Markdown. Недоступность передавай как `{"available": false, "error": "<безопасная причина>"}`. Не передавай credentials или сырые исключения в `error`.
+
+С `--prd-id` команда обновляет общий кэш и связывает полный результат с явно выбранной сессией. Цель и полнота payload проверяются до записи. Без `--prd-id` команда обновляет только общий кэш, не связывает и не меняет сессии. Не выбирай последнюю сессию автоматически.
+
+В обычном режиме каждый настроенный источник при доступном подключении требует явного результата версии или страницы. Если переданы оба доступных результата, их версии должны совпадать; противоречие возвращает `CANONICAL_SYNC_PAYLOAD_INVALID` до записи. Если версия совпадает с читаемым кэшем того же URL, страницу повторно загружать не нужно. При новой версии, отсутствующем или повреждённом снимке нужна страница либо явная недоступность. `--force` требует страницу каждого настроенного источника или явную недоступность, без сравнения версий. Пропущенный элемент payload не означает недоступность; `{}` не связывает настроенные источники при доступном подключении.
+
+Пример первой синхронизации трёх настроенных синтетических страниц:
+
+```json
+{
+  "pages": {
+    "prd_template": {"version": "1", "markdown": "# PRD Template\n## Задача\n## Сценарии\n"},
+    "product_areas": {"version": "2", "markdown": "# Product Areas\nSUPPORT: обращения пользователей.\n"},
+    "metric_tree": {"version": "3", "markdown": "# Metric Tree\nResolution Rate: доля решённых обращений.\n"}
+  }
+}
+```
+
+При сохранённом пропуске подключения (`atlassian_skipped: true`) или его недоступности `versions`/`pages` не требуются даже с настроенными URL. Явно пропущенные источники также обрабатываются без сетевых ответов. Для этих случаев допустим `{}` при уже существующей конфигурации. Встроенный PRD Template используется при пропуске шаблона, а также при недоступном внешнем шаблоне без читаемого кэша; внешний URL сохраняется. Недоступные справочники дают `unavailable`, при явном пропуске `skipped`. Читаемый кэш используется только для того же URL с предупреждением. Отсутствующие сведения остаются неизвестными.
+
+В `summary.readiness` поля `prd_template_available`, `product_areas_available`, `metric_tree_available` описывают доступность, а `all_sources_available` означает наличие всех источников. Они не подтверждают продуктовые решения. Повтор `unchanged` тоже связывает пустую сессию. Успех привязки проверяй по `session_bound: true`, затем читай содержание через `intake-status`.
+
+Неверная цель или неполный вход не меняют кэш. При ошибке сохранения сессии после общей синхронизации `CANONICAL_BINDING_STORAGE_FAILED` сообщает `details.cache_updated: true`, `details.session_bound: false`. После устранения причины повтори синхронизацию с тем же `--prd-id`: даже неизменённый кэш завершает привязку. Не повторяй интервью.
 
 ### save-prd
 
@@ -276,6 +331,10 @@ stdin содержит необязательные `revision_context`, `change`
 Код завершения процесса и JSON проверяются вместе. `pre-check` может завершиться с кодом 0 и вернуть `status: blocked`; продолжать можно только при `ready_for_intake: true`. `configure` имеет собственные успешные статусы из таблицы. У остальных команд ожидается `status: ok`, но проверка может при этом вернуть `passed: false` или `dry_run_status: failed`.
 
 Ошибки создания сессии и intake возвращают `status: error`, `code`, `message`, `action`, `retryable`; возможны `details`, `attempts`, `max_retries`. Ошибка вопроса `INTAKE_QUESTION_PAYLOAD_INVALID` означает неверную форму JSON-файла, `INTAKE_QUESTION_CONFLICT` означает несовместимость с текущим вопросом. У остальных команд возможны ненулевой код завершения и текст в stderr: это ошибка, даже если JSON отсутствует. Не трактуй отсутствие структурированного ответа как успех.
+
+`CANONICAL_SOURCES_REQUIRED` закрывает новый вопрос и dry-run без изменения ответов или кандидата. Следующее действие `sync-canonical-sources`; при отсутствующей конфигурации сначала нужна `configure`. `CANONICAL_CONFIG_REQUIRED` означает отсутствие конфигурации при sync, `CANONICAL_CONFIG_CORRUPT` её повреждение. `CANONICAL_SYNC_PAYLOAD_INVALID` означает неверный или неполный ответ источников, `CANONICAL_SYNC_STORAGE_FAILED` ошибку общего кэша, `CANONICAL_BINDING_STORAGE_FAILED` ошибку сохранения привязки. Во всех случаях проверь JSON и ненулевой код завершения; отсутствие traceback не означает успех.
+
+Повреждённую конфигурацию восстанови через `configure` с корректными настройками пользователя, затем повтори синхронизацию выбранной сессии. Сохранённые ответы остаются на месте. Данные повреждённого конфига не переносятся; при исправном конфиге неизменённые источники сохраняют кэш.
 
 При неверных данных сверяй конкретный вызов с этим файлом. Не подбирай синтаксис пробными командами и не показывай пользователю служебный журнал. При нарушении доступа используй штатное разрешение на доступ. При дефекте установки остановись с точной причиной. Для `SESSION_STORE_TEMPORARY_FAILURE` runtime уже выполнил одну начальную запись и до трёх повторов; не добавляй ещё один цикл. Существующее состояние не переписывай вручную и не перезапускай интервью автоматически.
 

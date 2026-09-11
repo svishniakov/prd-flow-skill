@@ -151,6 +151,10 @@ def _intake_payload(
 
 
 def _complete_intake(private_root: Path, prd_id: str, tmp_path: Path) -> None:
+    _run_internal("configure", private_root=private_root, stdin="{}")
+    _run_internal(
+        "sync-canonical-sources", private_root=private_root, stdin="{}", args=["--prd-id", prd_id]
+    )
     topics = [
         "scope",
         "primary_scenario",

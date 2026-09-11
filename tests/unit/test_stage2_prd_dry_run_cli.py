@@ -30,6 +30,14 @@ def _run(
         capture_output=True,
         text=True,
     )
+    if command == "session-create":
+        _run("configure", private_root=private_root, stdin="{}")
+        _run(
+            "sync-canonical-sources",
+            private_root=private_root,
+            stdin="{}",
+            args=["--prd-id", json.loads(stdin)["prd_id"]],
+        )
     return json.loads(result.stdout)
 
 
@@ -287,7 +295,7 @@ def test_intake_status_returns_control_state_and_active_projection(tmp_path: Pat
         args=["--prd-id", "prd-1"],
     )
 
-    assert set(report) == {"active_projection", "control_state", "status"}
+    assert set(report) == {"active_projection", "control_state", "canonical_sources", "status"}
     assert "questionnaire_items" not in report
     assert report["control_state"]["intake_status"] == "in_progress"
     assert report["active_projection"]["scope"]["scope_id"] == "scope-1"

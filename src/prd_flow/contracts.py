@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -187,6 +188,44 @@ class CanonicalSourceConfig(StrictModel):
     def skipped_source_has_no_url(self) -> CanonicalSourceConfig:
         if self.skipped and self.url:
             raise ValueError("skipped canonical source must not keep a url")
+        if (
+            self.skipped
+            and self.name is not SourceName.PRD_TEMPLATE
+            and self.snapshot_id is not None
+        ):
+            raise ValueError("skipped catalog must not keep a snapshot")
+        if (self.snapshot_id is None) != (self.remote_version is None):
+            raise ValueError("snapshot and version must be set together")
+        if self.snapshot_id is not None and (
+            not re.fullmatch(r"[a-z0-9_-]+", self.snapshot_id)
+            or not (self.remote_version or "").strip()
+        ):
+            raise ValueError("invalid snapshot identity")
+        return self
+
+
+class CanonicalSourceBinding(StrictModel):
+    configured_url: str | None = None
+    outcome: Literal["snapshot", "built-in", "unavailable", "skipped"]
+    snapshot_id: str | None = None
+    remote_version: str | None = None
+    reason: str | None = None
+
+    @model_validator(mode="after")
+    def validate_binding(self) -> CanonicalSourceBinding:
+        if (self.snapshot_id is None) != (self.remote_version is None):
+            raise ValueError("snapshot and version must be set together")
+        if self.outcome in {"snapshot", "built-in"} and not self.snapshot_id:
+            raise ValueError("snapshot outcome requires a snapshot")
+        if self.outcome == "skipped" and (self.snapshot_id or self.configured_url):
+            raise ValueError("skipped outcome cannot have a snapshot or URL")
+        if self.outcome == "unavailable" and not (self.reason or "").strip():
+            raise ValueError("unavailable outcome requires a reason")
+        if self.snapshot_id is not None and (
+            not re.fullmatch(r"[a-z0-9_-]+", self.snapshot_id)
+            or not (self.remote_version or "").strip()
+        ):
+            raise ValueError("invalid snapshot identity")
         return self
 
 
@@ -200,6 +239,16 @@ class AppConfig(StrictModel):
     sources: dict[SourceName, CanonicalSourceConfig]
     mcp_connections: dict[Literal["atlassian", "sequential_thinking"], McpConnectionConfig]
     publication_targets: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def complete_sources(self) -> AppConfig:
+        if set(self.sources) != set(SourceName):
+            raise ValueError("configuration requires all canonical sources")
+        if "atlassian" not in self.mcp_connections:
+            raise ValueError("configuration requires the Atlassian connection")
+        if any(name != source.name for name, source in self.sources.items()):
+            raise ValueError("source name mismatch")
+        return self
 
 
 class MetricDefinition(StrictModel):
@@ -705,6 +754,9 @@ class SessionState(StrictModel):
     template_hash: str | None = None
     contract_hash: str | None = None
     source_versions: dict[SourceName, str] = Field(default_factory=dict)
+    canonical_source_bindings: dict[SourceName, CanonicalSourceBinding] = Field(
+        default_factory=dict
+    )
     intake_topic: str | None = None
     intake_status: IntakeStatus = IntakeStatus.IN_PROGRESS
     current_question_id: str | None = None

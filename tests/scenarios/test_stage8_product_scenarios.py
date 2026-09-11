@@ -26,6 +26,14 @@ def _run(
         capture_output=True,
         text=True,
     )
+    if command == "session-create":
+        _run("configure", private_root=private_root, stdin="{}")
+        _run(
+            "sync-canonical-sources",
+            private_root=private_root,
+            stdin="{}",
+            args=["--prd-id", json.loads(stdin)["prd_id"]],
+        )
     return json.loads(result.stdout)
 
 

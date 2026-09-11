@@ -14,14 +14,19 @@ from pydantic import ValidationError
 
 from .canonical_sources import (
     BUILTIN_TEMPLATE_VERSION,
+    AtlassianVersionResponse,
+    CanonicalSyncPayload,
     DictAtlassianAdapter,
     SetupPayload,
     SyncMode,
+    canonical_sources_status,
+    current_source_binding,
     load_app_config,
     load_builtin_template,
     read_snapshot,
     save_initial_config,
     sync_canonical_sources,
+    validate_targeted_payload,
 )
 from .contracts import (
     SCHEMA_VERSION,
@@ -49,6 +54,7 @@ from .paths import (
     default_private_root,
     ensure_outside_git_repo,
     ensure_private_dir,
+    skill_root_from_file,
 )
 from .publication import (
     PublicationResponse,
@@ -60,6 +66,7 @@ from .redaction import hash_prd_text
 from .state_machine import (
     StateTransitionError,
     active_product_context,
+    bind_canonical_sources,
     build_dry_run_generation_packet,
     confirm_publication,
     create_session_state,
@@ -122,6 +129,30 @@ APPROVED_INTAKE_COMMANDS = {
 }
 
 SAFE_ERROR_DETAILS: dict[str, dict[str, object]] = {
+    "CANONICAL_SOURCES_REQUIRED": {
+        "message": "Process all canonical sources before continuing intake.",
+        "action": "sync-canonical-sources",
+    },
+    "CANONICAL_CONFIG_REQUIRED": {
+        "message": "Canonical source configuration is missing.",
+        "action": "configure",
+    },
+    "CANONICAL_CONFIG_CORRUPT": {
+        "message": "Canonical source configuration cannot be read.",
+        "action": "Restore a valid canonical source configuration.",
+    },
+    "CANONICAL_SYNC_PAYLOAD_INVALID": {
+        "message": "Canonical sync requires valid explicit responses for every configured source.",
+        "action": "Read intake-status and supply the required versions/pages, then retry.",
+    },
+    "CANONICAL_SYNC_STORAGE_FAILED": {
+        "message": "Canonical source cache could not be saved.",
+        "action": "Retry sync-canonical-sources after restoring storage access.",
+    },
+    "CANONICAL_BINDING_STORAGE_FAILED": {
+        "message": "The cache was updated, but the selected session was not bound.",
+        "action": "Retry sync-canonical-sources with the same --prd-id.",
+    },
     "INTAKE_QUESTION_PAYLOAD_INVALID": {
         "message": "The intake question payload is invalid.",
         "action": (
@@ -184,8 +215,7 @@ SAFE_ERROR_DETAILS: dict[str, dict[str, object]] = {
     "SESSION_CREATE_CONFLICT": {
         "message": "A saved session with this PRD id has different bootstrap content.",
         "action": (
-            "Continue the saved session or start with a new prd_id; do not "
-            "overwrite automatically."
+            "Continue the saved session or start with a new prd_id; do not overwrite automatically."
         ),
     },
     "STATE_SCHEMA_UNSUPPORTED": {
@@ -246,8 +276,7 @@ SAFE_ERROR_DETAILS: dict[str, dict[str, object]] = {
     "INTAKE_ANSWER_STORAGE_FAILED": {
         "message": "The intake answer was valid but could not be saved.",
         "action": (
-            "Keep the current question/action pending and retry after private "
-            "storage is writable."
+            "Keep the current question/action pending and retry after private storage is writable."
         ),
     },
 }
@@ -269,6 +298,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sync = subparsers.add_parser("sync-canonical-sources")
     sync.add_argument("--private-root")
+    sync.add_argument("--prd-id")
     sync.add_argument("--force", action="store_true")
 
     subparsers.add_parser("route-entry")
@@ -343,7 +373,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "configure":
         return _handle_configure(args.private_root)
     if args.command == "sync-canonical-sources":
-        return _handle_sync(args.private_root, force=args.force)
+        return _handle_sync(args.private_root, force=args.force, prd_id=args.prd_id)
     if args.command == "route-entry":
         payload = _read_stdin_json()
         scenario = detect_entry_scenario(str(payload.get("request", "")))
@@ -459,8 +489,7 @@ def _print_error(
 
 def _validation_details(error: ValidationError) -> dict[str, object]:
     fields = {
-        ".".join(str(part) for part in item["loc"])
-        for item in error.errors(include_input=False)
+        ".".join(str(part) for part in item["loc"]) for item in error.errors(include_input=False)
     }
     return {"fields": sorted(fields), "error_count": len(error.errors())}
 
@@ -487,7 +516,7 @@ def _session_create_fingerprint(state: SessionState) -> dict[str, object]:
 
 
 def _skill_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    return skill_root_from_file(__file__)
 
 
 def _project_version(skill_root: Path) -> str:
@@ -556,29 +585,87 @@ def _handle_configure(private_root_arg: str | None) -> int:
         payload = SetupPayload.model_validate(payload_data)
         private_root = _private_root(private_root_arg)
         save_initial_config(private_root, payload)
-    except (json.JSONDecodeError, ValidationError, PathSafetyError, OSError):
+    except (json.JSONDecodeError, ValidationError, PathSafetyError, StorageError, OSError):
         print(CONFIGURE_FAILURE_MESSAGE, file=sys.stderr)
         return 1
     _print_json({"status": "skipped" if not payload_data else "configured"})
     return 0
 
 
-def _handle_sync(private_root_arg: str | None, *, force: bool) -> int:
-    payload = _read_stdin_json()
+def _handle_sync(private_root_arg: str | None, *, force: bool, prd_id: str | None = None) -> int:
+    try:
+        payload = CanonicalSyncPayload.model_validate(_read_stdin_json())
+    except (json.JSONDecodeError, ValidationError, ValueError):
+        _print_error("CANONICAL_SYNC_PAYLOAD_INVALID")
+        return 1
     private_root = _private_root(private_root_arg)
-    config = read_model(_config_path(private_root), AppConfig)
+    state = (
+        _load_state_or_error(private_root, prd_id, recover=False) if prd_id is not None else None
+    )
+    if prd_id is not None and state is None:
+        return 1
+    if state is not None and state.prd_id != prd_id:
+        _print_error("SESSION_STATE_CORRUPT")
+        return 1
+    try:
+        config = load_app_config(private_root)
+    except MissingStateError:
+        _print_error("CANONICAL_CONFIG_REQUIRED")
+        return 1
+    except (StorageError, OSError, UnicodeError):
+        _print_error("CANONICAL_CONFIG_CORRUPT")
+        return 1
+    mode = SyncMode.FORCE if force else SyncMode.NORMAL
+    try:
+        if state is not None:
+            validate_targeted_payload(private_root, config, payload, mode)
+    except ValueError:
+        _print_error("CANONICAL_SYNC_PAYLOAD_INVALID")
+        return 1
+    if state is not None:
+        state = _load_state_or_error(private_root, prd_id)
+        if state is None:
+            return 1
     adapter = DictAtlassianAdapter(
-        versions=payload.get("versions", {}),
-        pages=payload.get("pages", {}),
+        versions={
+            name: AtlassianVersionResponse(available=page.available, version=page.version)
+            for name, page in payload.pages.items()
+        }
+        | payload.versions,
+        pages=payload.pages,
     )
-    _, summary = sync_canonical_sources(
-        private_root=private_root,
-        skill_root=Path(__file__).resolve().parents[1],
-        config=config,
-        adapter=adapter,
-        mode=SyncMode.FORCE if force else SyncMode.NORMAL,
-    )
-    _print_json({"status": "ok", "summary": summary.model_dump(mode="json")})
+    try:
+        config, summary = sync_canonical_sources(
+            private_root=private_root,
+            skill_root=_skill_root(),
+            config=config,
+            adapter=adapter,
+            mode=mode,
+        )
+    except (StorageError, OSError, UnicodeError):
+        _print_error("CANONICAL_SYNC_STORAGE_FAILED")
+        return 1
+    report = {"status": "ok", "summary": summary.model_dump(mode="json")}
+    if state is not None:
+        bindings = {name: current_source_binding(source) for name, source in config.sources.items()}
+        next_state = bind_canonical_sources(state, bindings)
+        try:
+            if next_state is not state:
+                _save_state(private_root, next_state)
+        except (StorageError, OSError, PathSafetyError):
+            _print_error(
+                "CANONICAL_BINDING_STORAGE_FAILED",
+                details={"cache_updated": True, "session_bound": False},
+            )
+            return 1
+        report.update(
+            prd_id=prd_id,
+            session_bound=True,
+            sources_processed=canonical_sources_status(private_root, next_state, config)[
+                "sources_processed"
+            ],
+        )
+    _print_json(report)
     return 0
 
 
@@ -675,9 +762,12 @@ def _handle_session_create(private_root_arg: str | None) -> int:
     return 0
 
 
-def _load_state_or_error(private_root: Path, prd_id: str) -> SessionState | None:
+def _load_state_or_error(
+    private_root: Path, prd_id: str, *, recover: bool = True,
+) -> SessionState | None:
     try:
-        recover_dry_run_candidate(private_root, prd_id=prd_id)
+        if recover:
+            recover_dry_run_candidate(private_root, prd_id=prd_id)
         return _load_state(private_root, prd_id)
     except StateSchemaError:
         _print_error("STATE_SCHEMA_UNSUPPORTED", retryable=False)
@@ -723,9 +813,33 @@ def _handle_session_status(private_root_arg: str | None, prd_id: str) -> int:
     return 0
 
 
+def _source_status_or_error(private_root: Path, state: SessionState) -> dict | None:
+    try:
+        config = load_app_config(private_root)
+    except MissingStateError:
+        config = None
+    except (StorageError, OSError, UnicodeError):
+        _print_error("CANONICAL_CONFIG_CORRUPT")
+        return None
+    return canonical_sources_status(private_root, state, config)
+
+
+def _require_sources(private_root: Path, state: SessionState) -> bool:
+    sources = _source_status_or_error(private_root, state)
+    if sources is None:
+        return False
+    if not sources["sources_processed"]:
+        _print_error("CANONICAL_SOURCES_REQUIRED", details={"canonical_sources": sources})
+        return False
+    return True
+
+
 def _handle_intake_status(private_root_arg: str | None, prd_id: str) -> int:
     state = _load_state_or_error(_private_root(private_root_arg), prd_id)
     if state is None:
+        return 1
+    sources = _source_status_or_error(_private_root(private_root_arg), state)
+    if sources is None:
         return 1
     try:
         active_projection = active_product_context(state)
@@ -741,12 +855,13 @@ def _handle_intake_status(private_root_arg: str | None, prd_id: str) -> int:
                 "active_scope_id": state.active_scope_id,
                 "current_question_id": state.current_question_id,
                 "current_decision_key": state.current_decision_key,
-                "next_action": state.next_action.value,
+                "next_action": sources["next_action"],
                 "dry_run_status": None
                 if state.dry_run_result is None
                 else state.dry_run_result.status,
             },
             "active_projection": active_projection,
+            "canonical_sources": sources,
         }
     )
     return 0
@@ -764,6 +879,8 @@ def _handle_intake_question(private_root_arg: str | None, prd_id: str, file_path
         return 1
     state = _load_state_or_error(_private_root(private_root_arg), prd_id)
     if state is None:
+        return 1
+    if not _require_sources(_private_root(private_root_arg), state):
         return 1
     try:
         state = register_intake_question(state, question)
@@ -820,6 +937,8 @@ def _handle_intake_answer(private_root_arg: str | None, prd_id: str, file_path: 
                     item.question_id == payload.question.question_id
                     for item in next_state.intake_questions
                 ):
+                    if not _require_sources(private_root, next_state):
+                        return 1
                     next_state = register_intake_question(next_state, payload.question)
             elif (
                 next_state.current_question_id != payload.question.question_id
@@ -857,13 +976,19 @@ def _handle_intake_answer(private_root_arg: str | None, prd_id: str, file_path: 
     except (PathSafetyError, StorageError, OSError):
         _print_error("INTAKE_ANSWER_STORAGE_FAILED", retryable=False)
         return 1
-    _print_json(
-        {
-            "status": "ok",
-            "topic": next_state.intake_topic,
-            "boundary_version": next_state.boundary_register.version,
-        }
-    )
+    report = {
+        "status": "ok",
+        "topic": next_state.intake_topic,
+        "boundary_version": next_state.boundary_register.version,
+    }
+    try:
+        config = load_app_config(private_root)
+    except (StorageError, OSError, UnicodeError):
+        config = None
+    sources = canonical_sources_status(private_root, next_state, config)
+    if not sources["sources_processed"]:
+        report.update(sources_processed=False, next_action="sync-canonical-sources")
+    _print_json(report)
     return 0
 
 
@@ -1001,6 +1126,8 @@ def _handle_prd_dry_run(private_root_arg: str | None, prd_id: str, file_path: st
         return 1
     state = _load_state_or_error(private_root, prd_id)
     if state is None:
+        return 1
+    if not _require_sources(private_root, state):
         return 1
     questionnaire_items = (
         [

@@ -62,6 +62,31 @@ def test_documented_bootstrap_runs_without_package_manager(tmp_path, symlinked) 
         text = text.replace(token, value)
     for name in ("session.json", "question.json", "answer.json", "dry-run.json"):
         (tmp_path / name).write_text(json.dumps(_example(text, name)), encoding="utf-8")
+    sources = {
+        "pages": {
+            name: {"version": "1", "markdown": f"# {name}"}
+            for name in ("prd_template", "product_areas", "metric_tree")
+        }
+    }
+    (tmp_path / "sources.json").write_text(json.dumps(sources), encoding="utf-8")
+    subprocess.run(
+        [
+            str(skill_root / ".venv/bin/python"),
+            "-I",
+            "-B",
+            "-m",
+            "prd_flow",
+            "configure",
+            "--private-root",
+            str(tmp_path / "private"),
+        ],
+        input=json.dumps(
+            {"source_urls": {name: f"https://example.test/{name}" for name in sources["pages"]}}
+        ),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
     (tmp_path / "candidate.md").write_text("# PRD\n\nConfirmed request handling.\n")
     # A product repository must not shadow the installed skill or supply its Python packages.
     (tmp_path / "prd_flow.py").write_text("raise RuntimeError('project import leaked')\n")
@@ -136,6 +161,23 @@ def test_invalid_question_preserves_state_without_traceback(
     private_args = ["--private-root", str(tmp_path / "private")]
     assert main(["session-create", *private_args]) == 0
     capsys.readouterr()
+    for command in ("configure", "sync-canonical-sources"):
+        subprocess.run(
+            [
+                str(Path.cwd() / ".venv/bin/python"),
+                "-I",
+                "-B",
+                "-m",
+                "prd_flow",
+                command,
+                *private_args,
+                *(["--prd-id", "prd-1"] if command.startswith("sync") else []),
+            ],
+            input="{}",
+            text=True,
+            capture_output=True,
+            check=True,
+        )
     question = _example(text, "question.json")
     question_file = tmp_path / "question.json"
     question_file.write_text(json.dumps(question), encoding="utf-8")

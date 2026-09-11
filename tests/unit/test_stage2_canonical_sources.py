@@ -72,7 +72,7 @@ def test_normal_sync_updates_changed_versions_and_reports_changed_sources(tmp_pa
 
     assert set(summary.changed_sources) == set(SourceName)
     assert summary.document_review_started is False
-    assert summary.readiness.can_approve is True
+    assert summary.readiness.all_sources_available is True
     assert all(result.status is SourceSyncStatus.UPDATED for result in summary.results.values())
     assert read_snapshot(
         private_root,
@@ -194,7 +194,7 @@ def test_unavailable_atlassian_uses_existing_snapshots_with_visible_sync_time(tm
 
     assert all(result.status is SourceSyncStatus.UNAVAILABLE for result in summary.results.values())
     assert all(result.last_successful_sync is not None for result in summary.results.values())
-    assert summary.readiness.can_approve is True
+    assert summary.readiness.all_sources_available is True
 
 
 @pytest.mark.ac("AC-SRC-07")
@@ -215,9 +215,9 @@ def test_missing_product_area_or_metric_returns_not_ready(tmp_path) -> None:
     )
 
     assert summary.readiness.prd_template_available is True
-    assert summary.readiness.product_area_confirmed is False
-    assert summary.readiness.primary_metric_confirmed is False
-    assert canonical_readiness(updated_config).can_approve is False
+    assert summary.readiness.product_areas_available is False
+    assert summary.readiness.metric_tree_available is False
+    assert canonical_readiness(updated_config).all_sources_available is False
 
 
 @pytest.mark.ac("AC-SRC-08")
