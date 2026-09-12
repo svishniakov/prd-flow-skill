@@ -849,6 +849,7 @@ def _handle_intake_status(private_root_arg: str | None, prd_id: str) -> int:
     _print_json(
         {
             "status": "ok",
+            "language": state.language,
             "control_state": {
                 "intake_status": state.intake_status.value,
                 "topic": state.intake_topic,

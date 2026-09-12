@@ -53,7 +53,7 @@ def test_role_launch_record_rejects_fork_context_true() -> None:
         RoleLaunchRecord.model_validate(
             {
                 "role": "ai-slops-hunter",
-                "requested_model": "gpt-5.6-luna",
+                "requested_model": "gpt-6-astra",
                 "requested_reasoning_effort": "medium",
                 "requested_fork_context": True,
                 "agent_id": "agent-1",
@@ -69,7 +69,7 @@ def test_role_launch_record_rejects_fork_context_true() -> None:
 def test_role_launch_record_is_audit_record_not_runtime_proof() -> None:
     record = RoleLaunchRecord(
         role=RoleName.AI_SLOPS_HUNTER,
-        requested_model="gpt-5.6-luna",
+        requested_model="gpt-6-astra",
         requested_reasoning_effort="medium",
         requested_fork_context=False,
         agent_id="agent-1",

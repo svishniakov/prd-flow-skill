@@ -13,10 +13,103 @@ from pathlib import Path
 import pytest
 
 from prd_flow.cli import build_parser, main
-from prd_flow.contracts import SessionState
+from prd_flow.contracts import DocumentBasis, ProductBoundaryRegister, RoleName, SessionState
 from prd_flow.paths import RuntimeEnvironmentError, check_runtime_environment
+from prd_flow.role_runtime import build_role_packet
 
 CONTRACT = Path("references/runtime-contract.md")
+
+
+def _language_command(tmp_path, command, *args, payload=None):
+    return subprocess.run(
+        [
+            str(Path.cwd() / ".venv/bin/python"),
+            "-I",
+            "-B",
+            "-m",
+            "prd_flow",
+            command,
+            "--private-root",
+            str(tmp_path / "private"),
+            *args,
+        ],
+        input=json.dumps(payload) if payload is not None else "",
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def _create_language_session(tmp_path, prd_id, language):
+    payload = {
+        "session_id": f"session-{prd_id}",
+        "prd_id": prd_id,
+        "document_ref": str(tmp_path / f"{prd_id}.md"),
+        "initial_request": "Document confirmed product behavior.",
+    }
+    if language is not None:
+        payload["language"] = language
+    result = _language_command(tmp_path, "session-create", payload=payload)
+    assert result.returncode == 0, result.stdout
+    assert json.loads(result.stdout)["state_saved"] is True
+    return tmp_path / "private" / "sessions" / prd_id / "state.json"
+
+
+@pytest.mark.parametrize("language", ["ru", "en", "ar", None])
+def test_intake_status_restores_language_without_writing_state(tmp_path, language):
+    state_path = _create_language_session(tmp_path, "language-prd", language)
+    before = state_path.read_bytes()
+    for _ in range(2):
+        result = _language_command(tmp_path, "intake-status", "--prd-id", "language-prd")
+        assert result.returncode == 0, result.stdout
+        assert result.stderr == ""
+        report = json.loads(result.stdout)
+        assert report["language"] == (language or "ru")
+        assert set(report) == {
+            "status",
+            "language",
+            "control_state",
+            "active_projection",
+            "canonical_sources",
+        }
+        assert report["status"] == "ok"
+        assert state_path.read_bytes() == before
+        packet = build_role_packet(
+            role=RoleName.AI_SLOPS_HUNTER,
+            goal="Synthetic language handoff contract check",
+            language=report["language"],
+            prd_text="# PRD",
+            basis=DocumentBasis(
+                document_revision=1, document_hash="sha256:" + "a" * 64, source_versions={}
+            ),
+            boundary_register=ProductBoundaryRegister(original_request="Synthetic PRD"),
+        )
+        assert packet.language == (language or "ru")
+
+
+def test_intake_status_selects_language_by_prd_id(tmp_path):
+    paths = {lang: _create_language_session(tmp_path, f"prd-{lang}", lang) for lang in ("en", "ar")}
+    before = {lang: path.read_bytes() for lang, path in paths.items()}
+    for lang in ("ar", "en", "ar"):
+        result = _language_command(tmp_path, "intake-status", "--prd-id", f"prd-{lang}")
+        assert result.returncode == 0, result.stdout
+        assert json.loads(result.stdout)["language"] == lang
+    assert {lang: path.read_bytes() for lang, path in paths.items()} == before
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_intake_status_language_does_not_replace_load_errors(tmp_path, corrupt):
+    if corrupt:
+        state_path = _create_language_session(tmp_path, "broken", "ar")
+        state_path.write_text("{invalid", encoding="utf-8")
+    result = _language_command(tmp_path, "intake-status", "--prd-id", "broken")
+    assert result.returncode == 1
+    assert result.stderr == ""
+    report = json.loads(result.stdout)
+    assert report["code"] == ("SESSION_STATE_CORRUPT" if corrupt else "SESSION_STATE_MISSING")
+    assert "language" not in report
+    assert str(tmp_path) not in result.stdout
 
 
 def _example(text: str, filename: str) -> dict:

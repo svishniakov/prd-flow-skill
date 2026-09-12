@@ -38,7 +38,7 @@
 | `route-entry` | `{"request": "<полное сообщение>"}` | Нет | `status: ok`, `scenario` |
 | `session-create` | Объект сессии | Нет | `status: ok`, `state_saved: true`, `schema_version: 4`, `idempotent_replay`, `write_attempts`, `max_retries`, `stage`, `next_action` |
 | `session-status --prd-id <prd-id>` | Нет | Нет | `status: ok`, `state` с версией документа и состоянием процесса |
-| `intake-status --prd-id <prd-id>` | Нет | Нет | `status: ok`, `control_state`, `active_projection`, `canonical_sources` |
+| `intake-status --prd-id <prd-id>` | Нет | Нет | `status: ok`, `language`, `control_state`, `active_projection`, `canonical_sources` |
 | `intake-question --prd-id <prd-id> --file <question.json>` | Нет | Плоский объект вопроса, без внешнего `question` | `status: ok`, `question_id`, `decision_key`, `topic` |
 | `intake-answer --prd-id <prd-id> --file <answer.json>` | Нет | Объект с обязательным `answer` | `status: ok`, `boundary_version`, `topic` |
 | `scope-select --prd-id <prd-id> --file <scope.json>` | Нет | Объект выбора scope | `status: ok`, `active_scope_id`, `intake_status` |
@@ -84,6 +84,12 @@
 ```
 
 После каждого изменяющего вызова дождись его результата. При ошибке не переходи к следующему шагу. `intake-status` читает сессию по переданному `--prd-id`; JSON с `session_id` ему не нужен. Ответ команды не содержит `session_id`: не пытайся проверять отсутствующее поле. Подтверждение создания берётся из `session-create.state_saved`, состояние читается по тому же `prd_id` и в том же хранилище.
+
+### Язык сессии
+
+`session-create` принимает существующее необязательное поле `language`: язык нового PRD, например `ru`, `en` или `ar`; default остаётся `ru`. PM передаёт явное пожелание пользователя, иначе язык начала общения. Язык источников не подменяет этот выбор.
+
+Успешный `intake-status` возвращает верхнеуровневый `language` прямо из сохранённого состояния, без нормализации и перезаписи. При RESUME PM читает его по `--prd-id` и передаёт тот же язык в `RoleTaskPacket.language`. Пользователь не выбирает язык повторно. Ошибки загрузки остаются ошибками без этого поля; `session-status` не меняется.
 
 ### Источники в intake-status
 

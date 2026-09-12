@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from prd_flow.contracts import (
@@ -48,46 +51,47 @@ def _product_basis() -> ProductReviewBasis:
 
 @pytest.mark.ac("AC-AGENT-01")
 @pytest.mark.ac("AC-AGENT-02")
-def test_launch_record_uses_role_profile_and_fork_context_false() -> None:
+@pytest.mark.parametrize("role", list(ROLE_PROFILES))
+def test_launch_record_uses_role_profile_and_fork_context_false(role) -> None:
     response = LauncherResponse(
         launch_status="accepted",
         agent_id="agent-1",
-        accepted_model=ROLE_PROFILES[RoleName.AI_SLOPS_HUNTER].model,
-        accepted_reasoning_effort=ROLE_PROFILES[RoleName.AI_SLOPS_HUNTER].reasoning_effort,
+        accepted_model=ROLE_PROFILES[role].model,
+        accepted_reasoning_effort=ROLE_PROFILES[role].reasoning_effort,
         accepted_fork_context=False,
     )
 
     record = build_launch_record(
-        role=RoleName.AI_SLOPS_HUNTER,
+        role=role,
         basis=_document_basis(),
         launcher_response=response,
     )
 
     assert record.requested_fork_context is False
-    assert record.requested_model == "gpt-5.6-luna"
+    assert record.requested_model == "gpt-6-astra"
+    assert record.requested_reasoning_effort == ROLE_PROFILES[role].reasoning_effort
     assert "not proof of actual model" in record.note
 
 
 @pytest.mark.ac("AC-AGENT-02")
-def test_launcher_mismatch_blocks_instead_of_silent_replacement() -> None:
+@pytest.mark.parametrize("role", list(ROLE_PROFILES))
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        {"accepted_model": "gpt-5.6-sol"},
+        {"accepted_reasoning_effort": "low"},
+        {"accepted_fork_context": True},
+    ],
+)
+def test_launcher_mismatch_blocks_instead_of_silent_replacement(role, mismatch) -> None:
     with pytest.raises(ValueError):
         build_launch_record(
-            role=RoleName.CHIEF_ARCHITECT,
+            role=role,
             basis=_product_basis(),
             launcher_response=LauncherResponse(
                 launch_status="accepted",
                 agent_id="agent-1",
-                accepted_model="gpt-5.6-luna",
-            ),
-        )
-    with pytest.raises(ValueError):
-        build_launch_record(
-            role=RoleName.CHIEF_ARCHITECT,
-            basis=_product_basis(),
-            launcher_response=LauncherResponse(
-                launch_status="accepted",
-                agent_id="agent-1",
-                accepted_fork_context=True,
+                **mismatch,
             ),
         )
 
@@ -125,11 +129,12 @@ def test_role_packet_rejects_private_config_and_full_chat() -> None:
 
 @pytest.mark.ac("AC-AGENT-03")
 @pytest.mark.ac("AC-AGENT-06")
-def test_role_packet_contains_minimal_context_and_no_mcp_access() -> None:
+@pytest.mark.parametrize("language", ["ru", "en", "ar"])
+def test_role_packet_contains_minimal_context_and_no_mcp_access(language) -> None:
     packet = build_role_packet(
         role=RoleName.DEVILS_ADVOCATE_PM,
         goal="review",
-        language="ru",
+        language=language,
         prd_text="# PRD",
         basis=_product_basis(),
         boundary_register=ProductBoundaryRegister(original_request="Need PRD"),
@@ -141,6 +146,52 @@ def test_role_packet_contains_minimal_context_and_no_mcp_access() -> None:
     assert "full_chat" not in dumped
     assert "MCP" in packet.instruction_boundary
     assert packet.basis == _product_basis()
+    assert packet.language == language
+
+
+@pytest.mark.parametrize(
+    "role,effort",
+    [
+        (RoleName.DEVILS_ADVOCATE_PM, "xhigh"),
+        (RoleName.AI_SLOPS_HUNTER, "medium"),
+        (RoleName.CHIEF_ARCHITECT, "xhigh"),
+    ],
+)
+def test_astra_profiles_match_role_files_and_specification(role, effort):
+    profile = ROLE_PROFILES[role]
+    assert (profile.model, profile.reasoning_effort) == ("gpt-6-astra", effort)
+    text = Path(f"agents/{role.value}.md").read_text(encoding="utf-8")
+    metadata = yaml.safe_load(text.split("---", 2)[1])
+    _assert_profile_copy(profile, metadata)
+    specification = Path("docs/design/prd-flow-v2.md").read_text(encoding="utf-8")
+    title = text.split("\n# ", 1)[1].splitlines()[0]
+    assert f"| {title} | `gpt-6-astra` | `{effort}` |" in specification
+
+
+def _assert_profile_copy(profile, metadata):
+    assert metadata["name"] == profile.role.value
+    assert metadata["model"] == profile.model
+    assert metadata["reasoning_effort"] == profile.reasoning_effort
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("model", "gpt-5.6-sol"),
+        ("reasoning_effort", "low"),
+    ],
+)
+@pytest.mark.parametrize("role", list(ROLE_PROFILES))
+def test_profile_coherence_detects_a_divergent_copy(role, field, value):
+    profile = ROLE_PROFILES[role]
+    metadata = {
+        "name": role.value,
+        "model": profile.model,
+        "reasoning_effort": profile.reasoning_effort,
+        field: value,
+    }
+    with pytest.raises(AssertionError):
+        _assert_profile_copy(profile, metadata)
 
 
 def test_role_packet_redacts_corporate_urls_and_tracks_hashes() -> None:

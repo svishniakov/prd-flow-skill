@@ -295,7 +295,13 @@ def test_intake_status_returns_control_state_and_active_projection(tmp_path: Pat
         args=["--prd-id", "prd-1"],
     )
 
-    assert set(report) == {"active_projection", "control_state", "canonical_sources", "status"}
+    assert set(report) == {
+        "active_projection",
+        "control_state",
+        "canonical_sources",
+        "language",
+        "status",
+    }
     assert "questionnaire_items" not in report
     assert report["control_state"]["intake_status"] == "in_progress"
     assert report["active_projection"]["scope"]["scope_id"] == "scope-1"

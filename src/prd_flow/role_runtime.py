@@ -30,17 +30,17 @@ class RoleProfile(StrictModel):
 ROLE_PROFILES: dict[RoleName, RoleProfile] = {
     RoleName.DEVILS_ADVOCATE_PM: RoleProfile(
         role=RoleName.DEVILS_ADVOCATE_PM,
-        model="gpt-5.6-sol",
+        model="gpt-6-astra",
         reasoning_effort="xhigh",
     ),
     RoleName.AI_SLOPS_HUNTER: RoleProfile(
         role=RoleName.AI_SLOPS_HUNTER,
-        model="gpt-5.6-luna",
+        model="gpt-6-astra",
         reasoning_effort="medium",
     ),
     RoleName.CHIEF_ARCHITECT: RoleProfile(
         role=RoleName.CHIEF_ARCHITECT,
-        model="gpt-5.6-sol",
+        model="gpt-6-astra",
         reasoning_effort="xhigh",
     ),
 }
